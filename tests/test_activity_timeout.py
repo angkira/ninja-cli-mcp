@@ -691,3 +691,39 @@ def test_inactivity_defaults_are_generous(monkeypatch):
     assert _get_inactivity_timeout("sequential_plan") == 900.0
     assert _get_inactivity_timeout("parallel_plan") == 600.0
     assert _get_inactivity_timeout("sequential_plan", model="openai/gpt-luna") == 900.0
+
+
+@pytest.mark.asyncio
+async def test_watchdog_sampling_never_blocks_the_event_loop(driver):
+    """psutil sampling sleeps (~0.5s+); it must run off-loop so other jobs stay served."""
+    import sys
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import subprocess,sys,time;"
+        "subprocess.Popen([sys.executable,'-c','import time;e=time.time()+6\nwhile time.time()<e: pass']);"
+        "time.sleep(4)",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    gaps: list[float] = []
+    stop = asyncio.Event()
+
+    async def ticker() -> None:
+        loop = asyncio.get_running_loop()
+        last = loop.time()
+        while not stop.is_set():
+            await asyncio.sleep(0.02)
+            now = loop.time()
+            gaps.append(now - last)
+            last = now
+
+    tick = asyncio.create_task(ticker())
+    try:
+        # inactivity 1s -> the watchdog samples the tree while the child burns CPU
+        await driver._stream_with_activity_timeout(process, max_timeout=30, inactivity_timeout=1.0)
+    finally:
+        stop.set()
+        await tick
+    assert gaps and max(gaps) < 0.4, f"event loop stalled for {max(gaps):.2f}s"

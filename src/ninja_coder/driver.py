@@ -136,6 +136,23 @@ def _tree_cpu_percent(
 _NO_CHANGES_TAIL_CHARS = 400
 
 
+def _sample_process_tree(pid: int) -> tuple[float, list[Any], list[Any]]:
+    """Blocking psutil sample of a process tree (sleeps up to ~0.5s + 0.2s/child).
+
+    Must run off the event loop. Returns ``(tree_cpu, stuck_lsp, busy_children)``.
+    """
+    import psutil
+
+    proc = psutil.Process(pid)
+    try:
+        children = proc.children(recursive=True)
+    except psutil.NoSuchProcess:
+        children = []
+    stuck: list[Any] = []
+    active: list[Any] = []
+    return _tree_cpu_percent(proc, children, stuck, active), stuck, active
+
+
 def _reconcile_with_git(
     parsed: ParsedResult,
     git_paths: list[str] | None,
@@ -1473,19 +1490,10 @@ class NinjaDriver:
                         try:
                             import psutil as _psutil
 
-                            proc = _psutil.Process(process.pid)
-
-                            # Sample CPU across the WHOLE process tree: the real
-                            # work runs in descendants (LSP, tool subprocesses,
-                            # nested agents), not in the parent.
-                            try:
-                                children = proc.children(recursive=True)
-                            except _psutil.NoSuchProcess:
-                                children = []
-                            stuck_children: list[Any] = []
-                            active_children: list[Any] = []
-                            parent_cpu = _tree_cpu_percent(
-                                proc, children, stuck_children, active_children
+                            stuck_children: list[Any]
+                            active_children: list[Any]
+                            parent_cpu, stuck_children, active_children = await asyncio.to_thread(
+                                _sample_process_tree, process.pid
                             )
 
                             # Kill stuck LSP children — let OpenCode recover
@@ -1835,7 +1843,8 @@ class NinjaDriver:
             # detached git worktree; quick/simple tasks run in-place with the
             # legacy AUTO safety-commit (per-type policy, see worktree.py).
             if not serve_pool_mode and WorktreeManager.is_enabled(task_type):
-                worktree_info = WorktreeManager().create(
+                worktree_info = await asyncio.to_thread(
+                    WorktreeManager().create,
                     repo_root=repo_root,
                     task_hint=task_desc,
                     step_id=step_id,
@@ -2127,10 +2136,8 @@ class NinjaDriver:
                 # warning, never a failed run.
                 if worktree_info is not None:
                     try:
-                        WorktreeManager().commit_changes(
-                            worktree_info.path,
-                            task_desc,
-                            self._worktree_changed_files(worktree_info),
+                        await asyncio.to_thread(
+                            self._commit_worktree_sync, worktree_info, task_desc
                         )
                     except WorktreeGitError as commit_exc:
                         logger.warning(f"Failed to commit agent output in worktree: {commit_exc}")
@@ -2238,7 +2245,9 @@ class NinjaDriver:
                 baseline = worktree_info.snapshot_commit or worktree_info.baseline_commit
                 manager = WorktreeManager()
                 try:
-                    touched_paths = manager.changed_files(worktree_info.path, baseline)
+                    touched_paths = await asyncio.to_thread(
+                        manager.changed_files, worktree_info.path, baseline
+                    )
                     git_paths = touched_paths if baseline else None
                 except WorktreeGitError as diff_exc:
                     logger.warning(
@@ -2247,7 +2256,8 @@ class NinjaDriver:
                     )
                     touched_paths = parsed.touched_paths
                 try:
-                    patch_path = manager.write_patch(
+                    patch_path = await asyncio.to_thread(
+                        manager.write_patch,
                         worktree_info.path,
                         baseline,
                         get_cache_dir()
@@ -2357,7 +2367,13 @@ class NinjaDriver:
             )
 
         finally:
-            self._release_worktree(worktree_info, task_logger, task_desc)
+            await asyncio.to_thread(self._release_worktree, worktree_info, task_logger, task_desc)
+
+    def _commit_worktree_sync(self, worktree_info: WorktreeInfo, task_desc: str) -> None:
+        """Commit the agent's output on the job branch (blocking git; run off-loop)."""
+        WorktreeManager().commit_changes(
+            worktree_info.path, task_desc, self._worktree_changed_files(worktree_info)
+        )
 
     @staticmethod
     def _worktree_changed_files(worktree_info: WorktreeInfo) -> list[str]:
