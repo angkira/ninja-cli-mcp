@@ -128,6 +128,13 @@ class ParsedResult:
     session_id: str | None = None
     """OpenCode session ID extracted from output (if available)."""
 
+    no_changes_inferred: bool = False
+    """True when ``success`` was downgraded only because the *text* output
+    named no touched files (exit code 0, no auth/API error). Output-text
+    parsing cannot see edits the agent made through tools it did not echo, so
+    callers that can ask git (worktree runs) must treat this as advisory and
+    override it when the branch actually has changes."""
+
 
 class CLIStrategy(Protocol):
     """Protocol defining the interface for CLI strategies.

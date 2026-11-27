@@ -39,6 +39,7 @@ from ninja_coder.models import (
 from ninja_coder.safety import validate_task_safety
 from ninja_coder.sessions import SessionManager
 from ninja_coder.strategies import CLIStrategyRegistry
+from ninja_coder.strategies.base import ParsedResult
 from ninja_coder.worktree import WorktreeGitError, WorktreeInfo, WorktreeManager
 from ninja_common.defaults import (
     DEFAULT_ABSOLUTE_TIMEOUT_PARALLEL_SEC,
@@ -93,6 +94,44 @@ _INACTIVITY_TIMEOUT_DEFAULTS: dict[str, float] = {
     "sequential": float(DEFAULT_INACTIVITY_TIMEOUT_SEQUENTIAL_SEC),
     "parallel": float(DEFAULT_INACTIVITY_TIMEOUT_PARALLEL_SEC),
 }
+
+
+_NO_CHANGES_TAIL_CHARS = 400
+
+
+def _reconcile_with_git(
+    parsed: ParsedResult,
+    git_paths: list[str] | None,
+    exit_code: int,
+    output_tail_source: str,
+) -> tuple[bool, str, str, bool]:
+    """Reconcile text-parsed success with the git-grounded diff of a worktree run.
+
+    The strategies decide "no files were modified" from the CLI's *text* output,
+    which misses edits the agent made without echoing them. In worktree mode git
+    is authoritative: commits on the job branch (plus uncommitted changes, which
+    are committed before the diff is taken) count as work done.
+
+    Args:
+        parsed: The strategy's parse of the CLI output.
+        git_paths: Files changed on the job branch relative to its baseline, or
+            ``None`` when git could not be asked.
+        exit_code: CLI exit code.
+        output_tail_source: Combined stdout/stderr, used to surface the agent's
+            own last words when there really are no changes.
+
+    Returns:
+        ``(success, summary, notes, retryable_error)``.
+    """
+    if not parsed.no_changes_inferred or exit_code != 0 or git_paths is None:
+        return parsed.success, parsed.summary, parsed.notes, parsed.retryable_error
+    if git_paths:
+        shown = ", ".join(git_paths[:5])
+        extra = f" and {len(git_paths) - 5} more" if len(git_paths) > 5 else ""
+        return True, f"✅ Modified {len(git_paths)} file(s): {shown}{extra}", "", False
+    tail = " ".join(output_tail_source.split())[-_NO_CHANGES_TAIL_CHARS:]
+    notes = f"{parsed.notes} Agent output (tail): {tail}" if tail else parsed.notes
+    return parsed.success, parsed.summary, notes, parsed.retryable_error
 
 
 def _get_inactivity_timeout(task_type: str, model: str = "") -> float:
@@ -2172,12 +2211,14 @@ class NinjaDriver:
             # model's self-report. Fall back to the parsed paths only if git
             # fails. Also write a binary patch of the agent's changes.
             touched_paths = parsed.touched_paths
+            git_paths: list[str] | None = None
             patch_path: str | None = None
             if worktree_info is not None:
                 baseline = worktree_info.snapshot_commit or worktree_info.baseline_commit
                 manager = WorktreeManager()
                 try:
                     touched_paths = manager.changed_files(worktree_info.path, baseline)
+                    git_paths = touched_paths if baseline else None
                 except WorktreeGitError as diff_exc:
                     logger.warning(
                         f"Git-grounded file list unavailable ({diff_exc}); "
@@ -2195,15 +2236,17 @@ class NinjaDriver:
                 except WorktreeGitError as patch_exc:
                     logger.warning(f"Could not write worktree patch: {patch_exc}")
 
-            notes = parsed.notes
+            success, summary, notes, retryable = _reconcile_with_git(
+                parsed, git_paths, exit_code, stdout + "\n" + stderr
+            )
             if worktree_commit_warning:
                 notes = f"{notes}\n{worktree_commit_warning}" if notes else worktree_commit_warning
 
             # Build result from parsed output
             result = self._attach_worktree_info(
                 NinjaResult(
-                    success=parsed.success,
-                    summary=parsed.summary,
+                    success=success,
+                    summary=summary,
                     notes=notes,
                     suspected_touched_paths=touched_paths,
                     patch_path=patch_path,
@@ -2212,7 +2255,7 @@ class NinjaDriver:
                     stdout=stdout,
                     stderr=stderr,
                     model_used=model,
-                    aider_error_detected=parsed.retryable_error,  # Generic retryable error flag
+                    aider_error_detected=retryable,  # Generic retryable error flag
                 ),
                 worktree_info,
             )

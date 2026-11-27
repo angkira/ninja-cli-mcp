@@ -311,6 +311,7 @@ class AgyStrategy:
 
         # Final validation: If we claim success but no files were touched, it's suspicious
         # NOTE: This only triggers if BOTH regex pattern matching AND filesystem scan found nothing
+        no_changes_inferred = False
         if success and not suspected_paths and len(combined_output) > 100:
             # Check if output suggests files should have been created/modified
             action_keywords = ["write", "creat", "modif", "updat", "edit", "add", "implement"]
@@ -322,6 +323,7 @@ class AgyStrategy:
             # regex patterns nor filesystem scan), mark as failure
             if has_action_intent:
                 success = False
+                no_changes_inferred = True
                 summary = "⚠️ Task completed but no files were modified"
                 notes = (
                     "CLI exited successfully but no file changes detected. Check logs for details."
@@ -329,6 +331,7 @@ class AgyStrategy:
                 logger.warning("Suspicious success: exit_code=0 but no files touched")
 
         return ParsedResult(
+            no_changes_inferred=no_changes_inferred,
             success=success,
             summary=summary,
             notes=notes,
