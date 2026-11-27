@@ -96,6 +96,43 @@ _INACTIVITY_TIMEOUT_DEFAULTS: dict[str, float] = {
 }
 
 
+_STUCK_LSP_MARKERS = ("pyright", "langserver", "tsserver")
+_STUCK_CHILD_CPU_PERCENT = 50.0
+
+
+def _tree_cpu_percent(
+    parent: Any,
+    children: list[Any],
+    stuck_children: list[Any],
+    active_children: list[Any],
+) -> float:
+    """Sum CPU percent over a process and all its descendants.
+
+    LSP servers pegging a core are collected in *stuck_children* (so the watchdog
+    can kill them) and excluded from the total; other busy children are listed
+    in *active_children*. Processes that vanish or deny access are skipped.
+    """
+    import psutil
+
+    try:
+        total = float(parent.cpu_percent(interval=0.5))
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        total = 0.0
+    for child in children:
+        try:
+            child_cpu = float(child.cpu_percent(interval=0.2))
+            cmdline = " ".join(child.cmdline())
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        if child_cpu > _STUCK_CHILD_CPU_PERCENT and any(m in cmdline for m in _STUCK_LSP_MARKERS):
+            stuck_children.append(child)
+            continue
+        total += child_cpu
+        if child_cpu > _STUCK_CHILD_CPU_PERCENT:
+            active_children.append(child)
+    return total
+
+
 _NO_CHANGES_TAIL_CHARS = 400
 
 
@@ -162,6 +199,7 @@ def _get_inactivity_timeout(task_type: str, model: str = "") -> float:
     if type_override is not None:
         return float(type_override)
 
+    type_default = _INACTIVITY_TIMEOUT_DEFAULTS.get(base_type, _INACTIVITY_TIMEOUT_DEFAULTS["quick"])
     agent_models = os.environ.get("NINJA_INACTIVITY_TIMEOUT_AGENT_MODELS", "180")
     try:
         agent_timeout = float(agent_models)
@@ -174,14 +212,15 @@ def _get_inactivity_timeout(task_type: str, model: str = "") -> float:
         # no local CPU activity; give them a much more generous window.
         coding_plan_timeout = os.environ.get("NINJA_INACTIVITY_TIMEOUT_CODING_PLAN", "300")
         try:
-            return float(coding_plan_timeout)
+            model_floor = float(coding_plan_timeout)
         except ValueError:
-            return 300.0
+            model_floor = 300.0
+        return max(model_floor, type_default)
 
     if model_lower and any(tag in model_lower for tag in ("luna", "grok", "agent")):
-        return agent_timeout
+        return max(agent_timeout, type_default)
 
-    return _INACTIVITY_TIMEOUT_DEFAULTS.get(base_type, _INACTIVITY_TIMEOUT_DEFAULTS["quick"])
+    return type_default
 
 
 def _get_absolute_timeout(task_type: str, explicit_timeout: int | None = None) -> float | None:
@@ -1387,7 +1426,6 @@ class NinjaDriver:
         stdout_chunks: list[bytes] = []
         absolute_deadline = _time.monotonic() + max_timeout if max_timeout is not None else None
         last_activity = _time.monotonic()
-        count_stderr_activity = os.environ.get("NINJA_INACTIVITY_COUNT_STDERR") == "1"
         stderr_chunks: list[bytes] = []
 
         # Bind this subprocess to the active MCP task (if any) so a
@@ -1406,8 +1444,8 @@ class NinjaDriver:
                     if not chunk:
                         return b"".join(stderr_chunks)
                     stderr_chunks.append(chunk)
-                    if count_stderr_activity:
-                        last_activity = _time.monotonic()
+                    # Any stderr byte is proof of life (progress, retries, logs).
+                    last_activity = _time.monotonic()
             return b""
 
         stderr_task = asyncio.create_task(_read_stderr())
@@ -1437,35 +1475,18 @@ class NinjaDriver:
 
                             proc = _psutil.Process(process.pid)
 
-                            # Check parent CPU
-                            parent_cpu = proc.cpu_percent(interval=0.5)
-
-                            # Check children CPU — find stuck ones (high CPU, no relation to output)
+                            # Sample CPU across the WHOLE process tree: the real
+                            # work runs in descendants (LSP, tool subprocesses,
+                            # nested agents), not in the parent.
                             try:
                                 children = proc.children(recursive=True)
                             except _psutil.NoSuchProcess:
                                 children = []
-
-                            stuck_children: list[_psutil.Process] = []
-                            active_children: list[_psutil.Process] = []
-                            for child in children:
-                                try:
-                                    child_cpu = child.cpu_percent(interval=0.2)
-                                    cmdline = " ".join(child.cmdline())
-                                    if child_cpu > 50.0:  # pegging CPU
-                                        if any(
-                                            s in cmdline
-                                            for s in ["pyright", "langserver", "tsserver"]
-                                        ):
-                                            stuck_children.append(child)
-                                            logger.warning(
-                                                f"[watchdog] Detected stuck LSP child pid={child.pid} "
-                                                f"cpu={child_cpu:.0f}% cmd={cmdline[:80]!r}"
-                                            )
-                                        else:
-                                            active_children.append(child)
-                                except (_psutil.NoSuchProcess, _psutil.AccessDenied):
-                                    pass
+                            stuck_children: list[Any] = []
+                            active_children: list[Any] = []
+                            parent_cpu = _tree_cpu_percent(
+                                proc, children, stuck_children, active_children
+                            )
 
                             # Kill stuck LSP children — let OpenCode recover
                             for child in stuck_children:
@@ -1479,11 +1500,11 @@ class NinjaDriver:
                                         f"[watchdog] Could not kill child {child.pid}: {ke}"
                                     )
 
-                            if parent_cpu > cpu_check_threshold or active_children:
+                            if parent_cpu > cpu_check_threshold:
                                 cpu_active = True
                                 logger.info(
                                     f"[activity] No output for {seconds_idle:.0f}s but "
-                                    f"parent_cpu={parent_cpu:.1f}% active_children={len(active_children)} — extending"
+                                    f"tree_cpu={parent_cpu:.1f}% active_children={len(active_children)} — extending"
                                 )
                             elif stuck_children:
                                 # Killed stuck children, give OpenCode a chance to recover

@@ -390,11 +390,11 @@ class TestInactivityTimeout:
 
     def test_sequential_default(self, monkeypatch):
         monkeypatch.delenv("NINJA_INACTIVITY_TIMEOUT", raising=False)
-        assert _get_inactivity_timeout("sequential") == 180.0
+        assert _get_inactivity_timeout("sequential") == 900.0
 
     def test_plan_variant_inherits_base(self, monkeypatch):
         monkeypatch.delenv("NINJA_INACTIVITY_TIMEOUT", raising=False)
-        assert _get_inactivity_timeout("parallel_plan") == 180.0
+        assert _get_inactivity_timeout("parallel_plan") == 600.0
 
     def test_global_override(self, monkeypatch):
         monkeypatch.setenv("NINJA_INACTIVITY_TIMEOUT", "30")

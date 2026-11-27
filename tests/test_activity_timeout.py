@@ -636,3 +636,58 @@ async def test_activity_based_timeout_mixed_stdout_stderr(driver, tmp_path, monk
 if __name__ == "__main__":
     # Run tests
     pytest.main([__file__, "-v", "-s"])
+
+
+@pytest.mark.asyncio
+async def test_busy_child_with_idle_parent_is_not_killed(monkeypatch):
+    """A descendant burning CPU while the parent is idle must extend the deadline."""
+    import subprocess
+    import sys
+
+    from ninja_coder.driver import _tree_cpu_percent
+
+    psutil = pytest.importorskip("psutil")
+    parent = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess,sys,time;"
+            "subprocess.Popen([sys.executable,'-c','while True: pass']);"
+            "time.sleep(30)",
+        ]
+    )
+    try:
+        proc = psutil.Process(parent.pid)
+        children: list = []
+        for _ in range(100):  # interpreter start-up is slow under load
+            children = proc.children(recursive=True)
+            if children:
+                break
+            await asyncio.sleep(0.1)
+        assert children, "child did not start"
+        await asyncio.sleep(0.5)
+        stuck: list = []
+        active: list = []
+        total = _tree_cpu_percent(proc, children, stuck, active)
+        assert proc.cpu_percent(interval=0.2) < 5.0  # parent really is idle
+        assert total > 1.0  # the old parent-only check would have killed this run
+        assert len(active) == 1 and not stuck
+    finally:
+        for c in psutil.Process(parent.pid).children(recursive=True):
+            c.kill()
+        parent.kill()
+        parent.wait()
+
+
+def test_inactivity_defaults_are_generous(monkeypatch):
+    from ninja_coder.driver import _get_inactivity_timeout
+
+    for var in (
+        "NINJA_INACTIVITY_TIMEOUT",
+        "NINJA_INACTIVITY_TIMEOUT_SEQUENTIAL",
+        "NINJA_INACTIVITY_TIMEOUT_PARALLEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    assert _get_inactivity_timeout("sequential_plan") == 900.0
+    assert _get_inactivity_timeout("parallel_plan") == 600.0
+    assert _get_inactivity_timeout("sequential_plan", model="openai/gpt-luna") == 900.0
