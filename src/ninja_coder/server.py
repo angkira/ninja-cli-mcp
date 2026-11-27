@@ -17,9 +17,11 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import faulthandler
 import itertools
 import json
 import logging
+import signal
 import sys
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -1603,6 +1605,11 @@ def run() -> None:
     )
 
     args = parser.parse_args()
+
+    # `kill -USR1 <pid>` prints every thread's Python stack to stderr (the
+    # journal) without stopping the process: diagnoses a wedged event loop
+    # when ptrace (py-spy/gdb) is unavailable.
+    faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
 
     # Load config from ~/.ninja-mcp.env into environment variables
     # This ensures settings like NINJA_CODE_BIN are available
