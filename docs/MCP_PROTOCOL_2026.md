@@ -378,9 +378,11 @@ curl -N http://127.0.0.1:8103/mcp \
 ```
 
 Stream order: acknowledgement (honoured `taskIds`; unknown ids omitted) → one
-snapshot per task → one frame per status or `statusMessage` change → the
-`subscriptions/listen` response once every acknowledged task is terminal.
-SSE comment lines are keepalives. There is no resumability: re-listen after a
+snapshot per task → one frame per status or `statusMessage` change (store
+events, plus a re-read of pending tasks every 5 s without one) → the
+`subscriptions/listen` response once every acknowledged task is terminal or
+gone. A stream watching no task stays open until the client cancels it; a
+backlog overflow ends it with `-32603`. SSE comment lines are keepalives. There is no resumability: re-listen after a
 drop. Details and the store→bus seam: [MCP_TASKS.md](MCP_TASKS.md#push-instead-of-poll-notificationstasks).
 
 ### 4.4 Durable state
@@ -612,8 +614,11 @@ spawns. Nothing is exported unless you ask for it:
 | `OTEL_EXPORTER_OTLP_PROTOCOL` / `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `grpc` selects the gRPC exporter; anything else uses HTTP/protobuf |
 | other `OTEL_EXPORTER_OTLP_*` (headers, timeout, …) | Read by the exporter itself |
 
-Export also needs the optional extra — without it the servers start normally
-and log once at debug level:
+Export also needs the optional extra. Telemetry never stops a server from
+starting: without any `OTEL_*` configuration it logs once at debug level; if
+export *was* requested but cannot be set up (extra missing, unsupported
+exporter, exporter/provider construction error) it logs a **WARNING** and runs
+without export:
 
 ```bash
 pip install 'ninja-mcp[otel]'      # opentelemetry-sdk + opentelemetry-exporter-otlp
@@ -639,8 +644,12 @@ that did not declare Tasks) are covered by the SDK's `tools/call` span.
 
 Subprocesses: the coder CLI (`driver.py`) and the agent's shell steps
 (`run_cancellable`) receive `TRACEPARENT` / `TRACESTATE` (W3C env-carrier
-convention) from the current span, so a CLI that understands them joins the
-trace. The long-lived `opencode serve` pool process is shared across jobs and
+convention) from the current span **only while it is recording** (export
+configured), so a CLI that understands them joins the trace. With telemetry
+off nothing is injected — not even a `traceparent` the client sent in
+`_meta` — and a `TRACEPARENT`/`TRACESTATE` the server inherited from its own
+environment is removed from the child's environment unless it is exactly the
+context currently being propagated. The long-lived `opencode serve` pool process is shared across jobs and
 does not get a per-job trace context.
 
 ### 8.2 Watching a task
