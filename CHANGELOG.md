@@ -1,6 +1,23 @@
 # Changelog
 
-## Unreleased
+## 3.0.0 - 2026-12-06
+
+### Added
+- Task status push for the MCP Tasks extension: `subscriptions/listen` with
+  `notifications.taskIds` streams `notifications/tasks` (full task state, same render as
+  `tasks/get`) on every status/statusMessage change; snapshot after the ack, periodic
+  reconcile against the store, clean close when all watched tasks are terminal. Clients
+  that did not declare `io.modelcontextprotocol/tasks` get `-32021`. Idle listens are
+  capped separately so they cannot starve task streams. Polling via `tasks/get` is unchanged.
+- Opt-in OpenTelemetry export (`pip install 'ninja-mcp[otel]'` + standard `OTEL_*` env):
+  `ninja.job` spans around job execution, W3C `TRACEPARENT`/`TRACESTATE` propagated into
+  spawned CLI subprocesses. Setup failures never crash startup and are logged at WARNING.
+- `SIGUSR1` dumps all coder thread stacks to stderr.
+
+### Fixed
+- Coder: git, not CLI text, decides "no file changes" in worktree runs; blocking git/psutil
+  work moved off the event loop; inactivity watchdog measures the whole process tree
+  (defaults 900 s sequential / 600 s parallel).
 
 ### Changed
 - **Breaking:** the legacy HTTP+SSE transport (`/sse`, `/messages`) is removed. HTTP mode
