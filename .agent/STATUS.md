@@ -7,6 +7,21 @@
 **Last Updated:** 2026-12-06
 **Session Type:** Feature/Major release - MCP SDK 2.3.0 port + protocol 2026-07-28 (Skills, Tasks, Elicitation, File Uploads)
 
+## Latest Session (2026-12-06): ci-flakes-3.0.1 — fix the two red tests of CI run 47662457488
+
+**Branch:** `fix/ci-flakes-3.0.1` (from `main` @ `a1c0682`). **Status:** done, not pushed.
+
+- `test_task_push.py` idle-stream test: the test timed out `next_frame()`, which
+  cancelled the SSE read. httpcore closes the connection on a cancelled body read, so
+  the server cancelled the idle handler. Product ordering was already correct (slot
+  before ack, `task_push.py:398-401`). `RawClient.listen` now reads frames in a
+  background task and queues them.
+- `test_sigusr1_dump.py`: it hard-coded signal `10`, which is SIGBUS on macOS
+  (SIGUSR1=30). It was not an install race: `run()` registers the handler before
+  `asyncio.run`. The test now sends `signal.SIGUSR1` and waits for the dump.
+- **Open (env):** the shared `.venv` mixes `opentelemetry-api` 1.46.1 with sdk/exporters
+  1.45.2, so two `test_telemetry.py` tests fail locally with an ImportError.
+
 ## Latest Session (2026-12-06): task-push-otel — task status push + OpenTelemetry
 
 **Branch:** `feat/task-push-otel` (based on `main` @ `213c5b8`). **Status:** done, not merged.
