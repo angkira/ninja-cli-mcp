@@ -220,18 +220,43 @@ class RawClient:
     async def listen(
         self, notifications: dict[str, Any]
     ) -> AsyncIterator[tuple[int, Callable[[], Awaitable[dict[str, Any]]]]]:
-        """Open ``subscriptions/listen``; yield ``(subscription_id, next_frame)``."""
+        """Open ``subscriptions/listen``; yield ``(subscription_id, next_frame)``.
+
+        A background reader owns the SSE body and queues its frames, so a
+        caller may time out ``next_frame()`` (to assert silence) without
+        cancelling the read: httpcore closes the connection when a body read
+        is cancelled, which the server sees as a client disconnect.
+        """
         request_id, body, headers = self.envelope(
             SUBSCRIPTIONS_LISTEN_METHOD, {"notifications": notifications}
         )
         async with self._http.stream("POST", self._url, json=body, headers=headers) as response:
             assert response.status_code == 200
-            frames = _sse_frames(response)
+            frames: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+            async def read_frames() -> None:
+                try:
+                    async for frame in _sse_frames(response):
+                        frames.put_nowait(frame)
+                finally:
+                    frames.put_nowait(None)  # end of stream
+
+            reader = asyncio.create_task(read_frames())
 
             async def next_frame() -> dict[str, Any]:
-                return await asyncio.wait_for(anext(frames), FRAME_TIMEOUT)
+                frame = await asyncio.wait_for(frames.get(), FRAME_TIMEOUT)
+                if frame is None:
+                    frames.put_nowait(None)  # keep reporting the end to later calls
+                    if reader.done() and not reader.cancelled() and reader.exception():
+                        raise AssertionError("listen stream read failed") from reader.exception()
+                    raise AssertionError("listen stream ended before the expected frame")
+                return frame
 
-            yield request_id, next_frame
+            try:
+                yield request_id, next_frame
+            finally:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
 
 
 def _parse_sse(text: str) -> list[dict[str, Any]]:
@@ -368,11 +393,15 @@ async def test_unsupported_filter_kinds_are_not_acknowledged_and_stream_stays_op
             ack = await next_frame()
             assert ack["method"] == ACK_METHOD
             assert ack["params"]["notifications"] == {}
+            # The idle slot is taken before the acknowledgement is sent, so a
+            # client that has seen the ack always observes it.
+            assert harness.listen.idle_streams == 1
+            assert harness.listen.open_streams == 0
             # Nothing is watched: the stream stays open (no close for a generic
             # client to re-listen on) until the client cancels it.
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(next_frame(), QUIET_PERIOD)
-            # It holds an idle slot, not a task-stream slot.
+            # Still open, still an idle slot, not a task-stream slot.
             assert harness.listen.idle_streams == 1
             assert harness.listen.open_streams == 0
         await _until(lambda: harness.listen.idle_streams == 0)
