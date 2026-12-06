@@ -11,6 +11,13 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+
+import anyio
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+from mcp.client.streamable_http import streamable_http_client
+from mcp.server.stdio import stdio_server
+from mcp.shared.message import SessionMessage
 
 from ninja_common.defaults import AVAILABLE_MODULES, DEFAULT_ENABLED_MODULES, DEFAULT_PORTS
 from ninja_common.logging_utils import get_logger
@@ -38,148 +45,89 @@ SYSTEMD_POLL_INTERVAL_S = 0.25
 SYSTEMCTL_TIMEOUT_S = 10.0
 
 
-async def stdio_to_http_proxy(url: str) -> None:
-    """Forward stdio to HTTP/SSE daemon.
+#: Default TCP ports for URLs that omit one.
+HTTP_DEFAULT_PORT = 80
+HTTPS_DEFAULT_PORT = 443
 
-    This acts as a proxy that bridges stdio (used by MCP clients like Claude Code)
-    to HTTP/SSE (used by persistent daemons).
+#: Streamable HTTP path of every module daemon.
+DAEMON_MCP_PATH = "/mcp"
 
-    CRITICAL: This proxy is a BRIDGE, not the daemon itself. Multiple proxies can
-    connect to the same singleton daemon. The proxy should be resilient and not
-    close the daemon connection when stdin closes.
+#: How long the bridge waits for the daemon's TCP port to accept a connection.
+BRIDGE_CONNECT_TIMEOUT_S = 5.0
+
+
+class BridgeConnectionError(RuntimeError):
+    """Raised when the daemon behind a bridge cannot be reached."""
+
+
+async def _ensure_daemon_reachable(url: str) -> None:
+    """Fail fast when nothing accepts TCP connections at ``url``.
 
     Args:
-        url: HTTP/SSE endpoint URL (e.g., http://127.0.0.1:8100/sse)
+        url: Streamable HTTP endpoint of the daemon.
+
+    Raises:
+        BridgeConnectionError: The URL has no host/port, or the connection is
+            refused or times out.
     """
-    import sys
+    parsed = urlparse(url)
+    if parsed.hostname is None:
+        raise BridgeConnectionError(f"Invalid daemon URL: {url}")
+    default_port = HTTPS_DEFAULT_PORT if parsed.scheme == "https" else HTTP_DEFAULT_PORT
+    port = parsed.port or default_port
+    try:
+        with anyio.fail_after(BRIDGE_CONNECT_TIMEOUT_S):
+            stream = await anyio.connect_tcp(parsed.hostname, port)
+    except (OSError, TimeoutError) as e:
+        raise BridgeConnectionError(f"Cannot reach daemon at {url}: {e}") from e
+    await stream.aclose()
 
-    import aiohttp
 
-    # Extract base URL
-    base_url = url.rsplit("/sse", 1)[0]
-    messages_url = None
-    stdin_closed = False
+async def stdio_to_streamable_http_bridge(
+    url: str,
+    *,
+    stdin: anyio.AsyncFile[str] | None = None,
+    stdout: anyio.AsyncFile[str] | None = None,
+) -> None:
+    """Bridge an MCP client on stdio to a daemon's Streamable HTTP endpoint.
 
-    async with aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=None, sock_read=None)
-    ) as session:
-        # Connect to SSE stream for server messages
-        async with session.get(url) as sse_response:
-            # Task to read from SSE and write to stdout
-            async def forward_from_daemon():
-                nonlocal messages_url
-                buffer = b""
+    The bridge is transparent: every JSON-RPC message (requests, responses,
+    notifications such as progress) is forwarded unchanged in both directions
+    using the SDK's own stdio and Streamable HTTP transports. It returns when
+    either side closes. Multiple bridges may attach to the same daemon; closing
+    one only ends its own MCP session.
 
-                try:
-                    async for chunk in sse_response.content.iter_any():
-                        buffer += chunk
+    Args:
+        url: Streamable HTTP endpoint (e.g. ``http://127.0.0.1:8100/mcp``).
+        stdin: Optional stdin substitute (defaults to the process stdin).
+        stdout: Optional stdout substitute (defaults to the process stdout).
 
-                        # Process complete lines
-                        while b"\n" in buffer:
-                            line, buffer = buffer.split(b"\n", 1)
-                            line_str = line.decode("utf-8").strip()
+    Raises:
+        BridgeConnectionError: The daemon is unreachable.
+    """
+    await _ensure_daemon_reachable(url)
 
-                            if not line_str:
-                                continue
+    async with (
+        stdio_server(stdin=stdin, stdout=stdout) as (stdio_read, stdio_write),
+        streamable_http_client(url) as (http_read, http_write),
+        anyio.create_task_group() as tg,
+    ):
 
-                            # Extract session endpoint from SSE
-                            if line_str.startswith("data: ") and messages_url is None:
-                                endpoint = line_str[6:].strip()
-                                if endpoint.startswith("/messages"):
-                                    messages_url = f"{base_url}{endpoint}"
-                                    logger.debug(f"Session endpoint: {messages_url}")
-                                    continue
-
-                            # Forward data messages to stdout (skip pings and endpoint events)
-                            if line_str.startswith("data: "):
-                                data = line_str[6:].strip()
-                                if data and data != "[DONE]" and not data.startswith(": ping"):
-                                    try:
-                                        sys.stdout.write(data + "\n")
-                                        sys.stdout.flush()
-                                    except (BrokenPipeError, OSError):
-                                        # stdout closed, but keep listening for daemon
-                                        logger.debug(
-                                            "stdout closed, but keeping SSE connection alive"
-                                        )
-                except Exception as e:
-                    logger.error(f"SSE connection error: {e}")
-                    raise
-
-            # Task to read from stdin and POST to daemon
-            async def forward_to_daemon():
-                nonlocal stdin_closed
-
-                # Wait for session endpoint to be set
-                max_wait = 100  # 10 seconds
-                wait_count = 0
-                while messages_url is None and wait_count < max_wait:
-                    await asyncio.sleep(0.1)
-                    wait_count += 1
-
-                if messages_url is None:
-                    logger.error("Timeout waiting for session endpoint")
-                    return
-
-                while True:
-                    try:
-                        # Read line from stdin (non-blocking)
-                        line = await asyncio.to_thread(sys.stdin.readline)
-                        if not line:
-                            # stdin closed - this is NORMAL when client disconnects
-                            logger.debug("stdin closed, proxy finishing input forwarding")
-                            stdin_closed = True
-                            # Don't break the SSE connection - let it continue receiving
-                            return
-
-                        # POST message to daemon (fire-and-forget, response comes via SSE)
-                        async with session.post(
-                            messages_url,
-                            json=json.loads(line),
-                            headers={"Content-Type": "application/json"},
-                        ) as resp:
-                            # Accept 200 or 202 (Accepted)
-                            if resp.status not in (200, 202):
-                                logger.error(f"HTTP error: {resp.status}")
-                                text = await resp.text()
-                                logger.error(f"Error response: {text}")
-                            # Don't wait for body - response comes through SSE
-
-                    except json.JSONDecodeError as e:
-                        logger.error(f"Invalid JSON from stdin: {e}")
+        async def pump(
+            source: MemoryObjectReceiveStream[SessionMessage | Exception],
+            sink: MemoryObjectSendStream[SessionMessage],
+            label: str,
+        ) -> None:
+            async with source, sink:
+                async for item in source:
+                    if isinstance(item, Exception):
+                        logger.error(f"Bridge {label} transport error: {item}")
                         continue
-                    except (BrokenPipeError, ConnectionError, OSError) as e:
-                        logger.debug(f"Connection error (expected when client disconnects): {e}")
-                        stdin_closed = True
-                        return
-                    except Exception as e:
-                        logger.error(f"Error forwarding to daemon: {e}")
-                        stdin_closed = True
-                        return
+                    await sink.send(item)
+            tg.cancel_scope.cancel()
 
-            # Run both directions concurrently
-            # Use return_exceptions to prevent one task failure from killing the other
-            tasks = [
-                asyncio.create_task(forward_from_daemon()),
-                asyncio.create_task(forward_to_daemon()),
-            ]
-
-            # Wait for both tasks, but don't let stdin closure kill SSE
-            _done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-
-            # If stdin task finished but SSE is still running, let SSE finish gracefully
-            if stdin_closed and pending:
-                logger.debug("stdin closed, waiting for SSE to finish gracefully")
-                # Give SSE a moment to finish any pending messages
-                await asyncio.sleep(0.5)
-
-            # Cancel remaining tasks
-            for task in pending:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+        tg.start_soon(pump, stdio_read, http_write, "stdio->daemon")
+        tg.start_soon(pump, http_read, stdio_write, "daemon->stdio")
 
 
 class DaemonManager:
@@ -927,7 +875,7 @@ class DaemonManager:
             "running": False,
             "pid": None,
             "port": port,
-            "url": f"http://127.0.0.1:{port}/sse",
+            "url": f"http://127.0.0.1:{port}{DAEMON_MCP_PATH}",
             "log": str(self._get_log_file(module)),
             "installed_version": self._installed_version(),
             "running_since": None,
@@ -942,7 +890,7 @@ class DaemonManager:
             "running": True,
             "pid": pid,
             "port": port,
-            "url": f"http://127.0.0.1:{port}/sse",
+            "url": f"http://127.0.0.1:{port}{DAEMON_MCP_PATH}",
             "log": str(self._get_log_file(module)),
             "installed_version": self._installed_version(),
             "running_since": self._format_timestamp(started),
@@ -1426,11 +1374,14 @@ def main() -> int:
         else:
             port = status["port"]
 
-        url = f"http://127.0.0.1:{port}/sse"
+        url = f"http://127.0.0.1:{port}{DAEMON_MCP_PATH}"
 
         try:
-            asyncio.run(stdio_to_http_proxy(url))
+            asyncio.run(stdio_to_streamable_http_bridge(url))
             return 0
+        except BridgeConnectionError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
         except Exception as e:
             print(f"Error connecting to daemon: {e}", file=sys.stderr)
             return 1

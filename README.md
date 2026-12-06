@@ -29,13 +29,13 @@ revisions from the same server object.
 
 | Server | Transports | Extensions advertised | Task-enabled tools |
 | --- | --- | --- | --- |
-| `ninja-coder` | stdio, SSE, Streamable HTTP | Skills, Tasks | 4 |
-| `ninja-researcher` | stdio, SSE, Streamable HTTP | Skills, Tasks | 3 |
-| `ninja-secretary` | stdio, SSE, Streamable HTTP | Skills, Tasks, Files (opt-in) | 2 |
-| `ninja-agent` | stdio, SSE, Streamable HTTP | Skills, Tasks | 2 |
+| `ninja-coder` | stdio, Streamable HTTP | Skills, Tasks | 4 |
+| `ninja-researcher` | stdio, Streamable HTTP | Skills, Tasks | 3 |
+| `ninja-secretary` | stdio, Streamable HTTP | Skills, Tasks, Files (opt-in) | 2 |
+| `ninja-agent` | stdio, Streamable HTTP | Skills, Tasks | 2 |
 
-With `--http` one process serves legacy SSE at `/sse` + `/messages` and modern
-Streamable HTTP at `/mcp` on the same port (defaults 8100–8103). Skills
+With `--http` one process serves Streamable HTTP at `/mcp` (plus a `GET /healthz`
+probe) on one port (defaults 8100–8103). Skills
 (`skills/list`, `skills/get`) and the Tasks extension (`tasks/get`,
 `tasks/cancel`) are advertised to modern clients only; clients that do not
 declare `io.modelcontextprotocol/tasks` keep the synchronous tool surface.

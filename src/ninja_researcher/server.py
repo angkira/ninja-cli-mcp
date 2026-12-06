@@ -598,12 +598,12 @@ async def main_stdio() -> None:
 
 
 async def main_http(host: str, port: int) -> None:
-    """Run the MCP server over HTTP (SSE at /sse, streamable HTTP at /mcp)."""
+    """Run the MCP server over HTTP (Streamable HTTP at /mcp, health at /healthz)."""
     import uvicorn
 
     from ninja_common.mcp_http import build_asgi_app
 
-    logger.info(f"Starting ninja-researcher server (HTTP/SSE mode) on {host}:{port}")
+    logger.info(f"Starting ninja-researcher server (Streamable HTTP mode) on {host}:{port}")
 
     server = create_server()
     app = build_asgi_app(server, host=host)
@@ -621,7 +621,7 @@ def run() -> None:
     parser.add_argument(
         "--http",
         action="store_true",
-        help="Run server in HTTP/SSE mode (default: stdio)",
+        help="Run server in Streamable HTTP mode (default: stdio)",
     )
     parser.add_argument(
         "--port",

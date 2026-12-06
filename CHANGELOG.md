@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **Breaking:** the legacy HTTP+SSE transport (`/sse`, `/messages`) is removed. HTTP mode
+  serves Streamable HTTP only at `/mcp`, plus `GET /healthz` (JSON liveness probe).
+  Clients configured for `/sse` must switch to `/mcp`.
+- `ninja-mcp daemon connect <module>` now bridges stdio to the daemon's Streamable HTTP
+  `/mcp` endpoint using the MCP SDK transports (`stdio_to_streamable_http_bridge`
+  replaces `stdio_to_http_proxy`); an unreachable daemon exits 1 with a clear stderr message.
+- Daemon status URLs and the container healthcheck now use `/mcp` and `/healthz`.
+
 ## 2.1.1 - 2026-11-26
 
 ### Fixed

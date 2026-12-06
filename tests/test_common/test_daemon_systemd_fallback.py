@@ -20,7 +20,7 @@ def test_status_falls_back_to_systemd_owner(tmp_path, monkeypatch):
     status = dm.status("coder")
     assert status["running"] is True
     assert status["pid"] == 4242
-    assert status["url"] == "http://127.0.0.1:8100/sse"
+    assert status["url"] == "http://127.0.0.1:8100/mcp"
     assert status["source"] == "systemd"
 
 

@@ -28,7 +28,7 @@ pip install -e ".[all]"           # everything
 # stdio (default)
 ninja-secretary
 
-# HTTP: streamable at /mcp, legacy SSE at /sse + /messages
+# HTTP: Streamable HTTP at /mcp (health probe at /healthz)
 ninja-secretary --http --port 8102
 ```
 

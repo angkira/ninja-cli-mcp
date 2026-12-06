@@ -106,9 +106,9 @@ docker compose --profile agent run --rm agent analyze --repo-root /workspace
 docker compose --profile researcher up --build
 ```
 
-Each HTTP/SSE service listens inside the container on its fixed port and is
-published to the selected localhost port. The SSE endpoints are `/sse` and
-`/messages`; healthchecks probe `/sse`.
+Each HTTP service listens inside the container on its fixed port and is
+published to the selected localhost port. Each serves Streamable HTTP at `/mcp`;
+healthchecks probe `GET /healthz`.
 
 | Profile | Container port | Default host port | Workspace access |
 | --- | ---: | ---: | --- |

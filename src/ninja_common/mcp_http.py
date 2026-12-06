@@ -1,89 +1,96 @@
-"""Shared ASGI wiring for the ninja MCP servers' HTTP transports.
+"""Shared ASGI wiring for the ninja MCP servers' HTTP transport.
 
-A single listening port serves two transports:
+A single listening port serves Streamable HTTP only (protocol ``2026-07-28``):
 
-- legacy HTTP+SSE at ``/sse`` with the client -> server back-channel at
-  ``/messages`` (the pre-2026-07-28 transport, kept for existing hosts);
-- modern streamable HTTP at ``/mcp`` (protocol ``2026-07-28``).
+- ``POST/GET/DELETE /mcp`` - the MCP endpoint;
+- ``GET /healthz`` - liveness probe for containers and supervisors.
+
+The legacy HTTP+SSE transport (``/sse`` + ``/messages``) is not served: it has
+been deprecated since protocol 2025-03-26. Long-running work is surfaced through
+the Tasks extension and progress notifications over the ``/mcp`` stream.
 
 ``build_asgi_app`` owns that wiring so the four servers do not copy the same
 route block. It reuses ``Server.streamable_http_app`` (which supplies the
-session-manager lifespan) and injects the SSE routes through its supported
+session-manager lifespan) and injects the health route through its supported
 ``custom_starlette_routes`` hook, so no Starlette internals are patched.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING, Any, Final
 
-from mcp.server.sse import SseServerTransport
-from starlette.responses import Response
+from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 
 if TYPE_CHECKING:
     from mcp.server.lowlevel.server import Server
     from starlette.applications import Starlette
-    from starlette.types import Receive, Scope, Send
+    from starlette.requests import Request
 
 
-class _SseEndpoint:
-    """Raw ASGI endpoint streaming one legacy SSE session."""
+#: Streamable HTTP endpoint path.
+MCP_PATH: Final = "/mcp"
 
-    def __init__(self, server: Server[Any], sse: SseServerTransport) -> None:
-        self._server = server
-        self._sse = sse
+#: Health probe path.
+HEALTH_PATH: Final = "/healthz"
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        async with self._sse.connect_sse(scope, receive, send) as streams:
-            await self._server.run(
-                streams[0], streams[1], self._server.create_initialization_options()
-            )
-        await Response()(scope, receive, send)
+#: Transport identifier reported by the health probe.
+TRANSPORT_NAME: Final = "streamable-http"
+
+#: Distribution that ships every ninja server.
+PACKAGE_NAME: Final = "ninja-mcp"
+
+#: Version reported when the distribution metadata is unavailable.
+UNKNOWN_VERSION: Final = "0.0.0-dev"
 
 
-class _MessageEndpoint:
-    """Raw ASGI endpoint for the legacy SSE client -> server back-channel."""
+def _package_version() -> str:
+    """Return the installed ``ninja-mcp`` version, or a dev placeholder."""
+    try:
+        return version(PACKAGE_NAME)
+    except PackageNotFoundError:
+        return UNKNOWN_VERSION
 
-    def __init__(self, sse: SseServerTransport) -> None:
-        self._sse = sse
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["method"] != "POST":
-            await Response("Not Found", status_code=404)(scope, receive, send)
-            return
-        await self._sse.handle_post_message(scope, receive, send)
+def _health_route(server_name: str, streamable_path: str, health_path: str) -> Route:
+    """Build the ``GET`` health route for one server."""
+    payload = {
+        "status": "ok",
+        "server": server_name,
+        "version": _package_version(),
+        "transport": TRANSPORT_NAME,
+        "endpoint": streamable_path,
+    }
+
+    async def healthz(_request: Request) -> JSONResponse:
+        return JSONResponse(payload)
+
+    return Route(health_path, endpoint=healthz, methods=["GET"])
 
 
 def build_asgi_app(
     server: Server[Any],
     *,
     host: str,
-    sse_path: str = "/sse",
-    message_path: str = "/messages",
-    streamable_path: str = "/mcp",
+    streamable_path: str = MCP_PATH,
+    health_path: str = HEALTH_PATH,
 ) -> Starlette:
-    """Build the combined ASGI app for one server.
+    """Build the ASGI app serving Streamable HTTP for one server.
 
     Args:
-        server: Low-level MCP server whose ``run`` loop serves SSE sessions.
+        server: Low-level MCP server to expose.
         host: Bind host, forwarded to the streamable-HTTP transport so its
             localhost DNS-rebinding guard matches the listener.
-        sse_path: Legacy SSE stream path.
-        message_path: Legacy SSE back-channel path. Must match the path baked
-            into the ``endpoint`` event sent to clients, hence no trailing
-            slash.
-        streamable_path: Modern streamable-HTTP path.
+        streamable_path: Streamable HTTP endpoint path.
+        health_path: Health probe path.
 
     Returns:
-        Starlette app serving both transports over one port.
+        Starlette app serving ``streamable_path`` and ``health_path``.
     """
-    sse = SseServerTransport(message_path)
     return server.streamable_http_app(
         host=host,
         streamable_http_path=streamable_path,
-        custom_starlette_routes=[
-            Route(sse_path, endpoint=_SseEndpoint(server, sse)),
-            Route(message_path, endpoint=_MessageEndpoint(sse)),
-        ],
+        custom_starlette_routes=[_health_route(server.name, streamable_path, health_path)],
     )

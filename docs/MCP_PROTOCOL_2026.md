@@ -19,22 +19,35 @@ negotiated per connection, not per process.
 | --- | --- | --- |
 | stdio | `ninja-coder` / `python -m ninja_coder.server` (default) | negotiated |
 | Streamable HTTP | `ninja-coder --http --port 8100`, endpoint `POST /mcp` | `2026-07-28` |
-| Legacy HTTP+SSE | same process, `GET /sse` + `POST /messages` | pre-2026 |
 
-HTTP mode binds one port and serves **both** transports from the same app
-(`src/ninja_common/mcp_http.py`), so a modern client uses `/mcp` while an older
-host keeps dialing `/sse`. Default ports: coder `8100`, researcher `8101`,
+HTTP mode binds one port and serves Streamable HTTP at `/mcp` plus a
+`GET /healthz` probe from one app (`src/ninja_common/mcp_http.py`). Default ports: coder `8100`, researcher `8101`,
 secretary `8102`, agent `8103`.
 
 ```bash
-# Modern client: point the host at the streamable endpoint
+# Point the host at the streamable endpoint
 ninja-coder --http --port 8100
-#   -> http://127.0.0.1:8100/mcp   (2026-07-28)
-
-# Legacy host: same process, SSE transport
-#   -> GET  http://127.0.0.1:8100/sse
-#   -> POST http://127.0.0.1:8100/messages
+#   -> http://127.0.0.1:8100/mcp      (2026-07-28)
+#   -> http://127.0.0.1:8100/healthz  (liveness JSON)
 ```
+
+### Transport
+
+Servers speak **Streamable HTTP only**, at `/mcp`. The legacy HTTP+SSE
+transport (`/sse` + `/messages`) is no longer served: it has been deprecated
+since protocol 2025-03-26 and is being removed from the spec (SEP-2596).
+
+- **Long work** uses the Tasks extension (submit, then poll `tasks/get`) and
+  progress notifications streamed over the `/mcp` response, not a separate
+  long-lived SSE channel.
+- **Health**: `GET /healthz` returns
+  `{"status":"ok","server":...,"version":...,"transport":"streamable-http","endpoint":"/mcp"}`.
+- **stdio-only clients** either run the server directly over stdio, or attach to
+  a running daemon through the bridge `ninja-mcp daemon connect <module>`
+  (stdio to `http://127.0.0.1:<port>/mcp`), or - if the client supports
+  Streamable HTTP - point straight at `http://127.0.0.1:<port>/mcp`.
+- **Migration**: a client configured for `http://127.0.0.1:<port>/sse` must be
+  changed to `/mcp` (type `http`/`streamable-http`).
 
 A `2026-07-28` client sees the extension blocks in the server capabilities; a
 legacy client sees the plain surface only:
