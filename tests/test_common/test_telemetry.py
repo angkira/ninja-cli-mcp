@@ -43,8 +43,7 @@ if TYPE_CHECKING:
 
 ENDPOINT_ENV = {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318"}
 PRINT_TRACE_ENV = (
-    "import os; print(os.environ.get('TRACEPARENT', ''));"
-    " print(os.environ.get('TRACESTATE', ''))"
+    "import os; print(os.environ.get('TRACEPARENT', '')); print(os.environ.get('TRACESTATE', ''))"
 )
 
 
@@ -106,9 +105,7 @@ def test_missing_extra_is_a_noop_not_a_crash(
     # A ``None`` entry makes ``import opentelemetry.sdk.trace`` raise ImportError.
     monkeypatch.setitem(sys.modules, "opentelemetry.sdk.trace", None)
     with caplog.at_level(logging.WARNING, logger=telemetry.__name__):
-        assert (
-            configure_telemetry("ninja-test", environ=ENDPOINT_ENV, install_global=False) is None
-        )
+        assert configure_telemetry("ninja-test", environ=ENDPOINT_ENV, install_global=False) is None
     # Export was requested by env, so the failure is visible, not silent.
     assert any(
         record.levelno == logging.WARNING and "otel" in record.getMessage()
@@ -124,11 +121,10 @@ def test_exporter_build_failure_never_crashes_startup(
 
     monkeypatch.setattr(telemetry, "_otlp_exporter", broken)
     with caplog.at_level(logging.WARNING, logger=telemetry.__name__):
-        assert (
-            configure_telemetry("ninja-test", environ=ENDPOINT_ENV, install_global=False) is None
-        )
+        assert configure_telemetry("ninja-test", environ=ENDPOINT_ENV, install_global=False) is None
     assert any(
-        record.levelno == logging.WARNING and "bad OTEL_EXPORTER_OTLP_HEADERS" in record.getMessage()
+        record.levelno == logging.WARNING
+        and "bad OTEL_EXPORTER_OTLP_HEADERS" in record.getMessage()
         for record in caplog.records
     )
 
@@ -220,7 +216,9 @@ def test_only_unsupported_exporters_is_a_noop() -> None:
 async def test_job_span_recorded_and_traceparent_reaches_subprocess(
     provider: TracerProvider, exporter: Any
 ) -> None:
-    with job_span("job-1", module="coder", tool="coder_simple_task", tracer_provider=provider) as span:
+    with job_span(
+        "job-1", module="coder", tool="coder_simple_task", tracer_provider=provider
+    ) as span:
         child = await run_cancellable([sys.executable, "-c", PRINT_TRACE_ENV], timeout=30)
         context = span.get_span_context()
 
