@@ -196,7 +196,8 @@ def _get_inactivity_timeout(task_type: str, model: str = "") -> float:
     """Resolve the inactivity-watchdog threshold for a task type.
 
     ``NINJA_INACTIVITY_TIMEOUT``, when set, overrides every task type.
-    Otherwise per-type defaults apply (quick=90s, sequential/parallel=180s).
+    Otherwise per-type defaults apply (``DEFAULT_INACTIVITY_TIMEOUT_*_SEC`` in
+    ``ninja_common.defaults``: quick=90s, sequential=900s, parallel=600s).
 
     Models that delegate work to nested sub-agents (e.g. ``gpt-5.6-luna``)
     legitimately go silent while a child agent runs, so they get a relaxed

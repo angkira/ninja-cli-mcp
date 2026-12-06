@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.0.1 - 2026-12-06
+
+### Fixed
+- CI: `test_task_push` idle-stream assertion no longer closes its own connection while
+  asserting silence (frames are read by a background task); `test_sigusr1_dump` sends the
+  platform's `signal.SIGUSR1` (signal 10 is SIGBUS on macOS) and waits for the dump
+  instead of sleeping.
+- `_get_inactivity_timeout` docstring states the real defaults (900 s / 600 s).
+
 ## 3.0.0 - 2026-12-06
 
 ### Added
