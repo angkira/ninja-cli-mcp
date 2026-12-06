@@ -91,10 +91,22 @@ Frames on the stream (SSE on `POST /mcp`; every frame carries
    race between `tools/call` returning the handle and the stream opening).
 3. One `notifications/tasks` per change: every status transition
    (`working` → `input_required` / `completed` / `failed` / `cancelled`) and every
-   `statusMessage` update (job heartbeats/progress).
-4. When every acknowledged task is terminal, the server ends the stream
-   gracefully with the `subscriptions/listen` response
+   `statusMessage` update (job heartbeats/progress). Changes that publish no
+   event (another process writing the shared `NINJA_TASKS_DB`, lazy TTL
+   expiry) are picked up by re-reading the pending tasks after 5 s without an
+   event (`DEFAULT_RECONCILE_INTERVAL_SECONDS`). A task that vanished (deleted,
+   expired) is no longer watched.
+4. When every acknowledged task is terminal or gone, the server ends the
+   stream gracefully with the `subscriptions/listen` response
    (`{"resultType": "complete", "_meta": {"io.modelcontextprotocol/subscriptionId": 7}}`).
+
+A stream that watches **no** task — no `taskIds`, only unknown ids, or only
+other filter kinds — stays open after the acknowledgement until the client
+cancels it (the core spec's long-lived stream); it never closes at once, so a
+client that re-listens on close does not spin. If a client stops reading and
+the stream's backlog (1024 events) overflows, the stream ends with a
+`-32603` error instead of a successful result, and its subscription slot is
+freed at once: re-listen or poll `tasks/get`.
 
 `notifications/tasks` params are the full task state — exactly what `tasks/get`
 returns at that moment, without the `resultType` discriminator:
@@ -113,7 +125,8 @@ silent empty stream. The ids are the durable store ids, so `coder_submit_*`
 job ids can be watched the same way.
 
 Implementation: the store (`SqliteTaskStore(events=…)`) publishes a
-`TaskChanged` event on an injected in-process bus for every committed change;
+`TaskChanged` event on an injected in-process bus for every committed change,
+deletion and stale-owner sweep;
 `TasksListenHandler` (`src/ninja_common/mcp_ext/task_push.py`) re-renders the
 task through the same code as `tasks/get` and writes the frame. There is no
 replay or resumability: after a dropped stream, re-listen (you get fresh

@@ -27,21 +27,25 @@ import httpx
 import pytest
 import uvicorn
 from mcp.server import Server, ServerRequestContext
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
     CallToolRequestParams,
     CallToolResult,
     ListToolsResult,
     PaginatedRequestParams,
+    INTERNAL_ERROR,
+    SubscriptionsListenRequestParams,
     TextContent,
     Tool,
 )
 
 from ninja_common.mcp_ext.apply import apply_extensions
-from ninja_common.mcp_ext.models import TASK_STATUS_COMPLETED, TaskChanged
+from ninja_common.mcp_ext.models import TASK_STATUS_COMPLETED, GetTaskResult, TaskChanged
 from ninja_common.mcp_ext.task_push import (
     SUBSCRIPTIONS_LISTEN_METHOD,
     TASK_IDS_FILTER_KEY,
     InMemoryTaskEventBus,
+    TasksListenHandler,
 )
 from ninja_common.mcp_ext.tasks_store import SqliteTaskStore
 from ninja_common.mcp_ext.wiring import build_protocol_extensions
@@ -62,6 +66,8 @@ TASKS_NOTIFICATION = "notifications/tasks"
 MISSING_CAPABILITY = -32021
 SLOW_TOOL = "slow_tool"
 FRAME_TIMEOUT = 10.0
+RECONCILE_INTERVAL = 0.2
+QUIET_PERIOD = 1.0
 
 
 # --------------------------------------------------------------------------- #
@@ -73,6 +79,7 @@ class PushHarness:
     """A server wired like the ninja servers, with a tool the test releases."""
 
     def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
         self.release = asyncio.Event()
         self.events = InMemoryTaskEventBus()
         self.store = SqliteTaskStore(db_path, events=self.events)
@@ -80,6 +87,10 @@ class PushHarness:
             "push-test", self.store, [SLOW_TOOL], task_events=self.events
         )
         self.tasks_ext = extensions.tasks_ext
+        # Same wiring, with a short reconcile interval so tests stay fast.
+        self.listen = TasksListenHandler(
+            self.tasks_ext, self.events, reconcile_interval=RECONCILE_INTERVAL
+        )
 
         async def list_tools(
             _ctx: ServerRequestContext[Any, Any], _params: PaginatedRequestParams | None
@@ -108,7 +119,7 @@ class PushHarness:
             on_call_tool=call_tool_with_tasks,
             on_list_resources=extensions.on_list_resources,
             on_read_resource=extensions.on_read_resource,
-            on_subscriptions_listen=extensions.on_subscriptions_listen,
+            on_subscriptions_listen=self.listen,
         )
         apply_extensions(self.server, [extensions.skills_ext, extensions.tasks_ext])
 
@@ -345,17 +356,63 @@ async def test_non_declaring_client_is_refused_task_notifications(harness: PushH
 
 
 @pytest.mark.parametrize("declare_tasks", [True, False])
-async def test_unsupported_filter_kinds_are_not_acknowledged(
+async def test_unsupported_filter_kinds_are_not_acknowledged_and_stream_stays_open(
     harness: PushHarness, declare_tasks: bool
 ) -> None:
+    async with client_for(harness, declare_tasks=declare_tasks) as client:
+        async with client.listen({"toolsListChanged": True}) as (_subscription_id, next_frame):
+            ack = await next_frame()
+            assert ack["method"] == ACK_METHOD
+            assert ack["params"]["notifications"] == {}
+            # Nothing is watched: the stream stays open (no close for a generic
+            # client to re-listen on) until the client cancels it.
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(next_frame(), QUIET_PERIOD)
+            assert harness.listen.open_streams == 1
+        await _until(lambda: harness.listen.open_streams == 0)
+
+
+async def test_listen_on_only_unknown_ids_stays_open(harness: PushHarness) -> None:
     async with (
-        client_for(harness, declare_tasks=declare_tasks) as client,
-        client.listen({"toolsListChanged": True}) as (subscription_id, next_frame),
+        client_for(harness, declare_tasks=True) as client,
+        client.listen({TASK_IDS_FILTER_KEY: ["no-such-task"]}) as (_subscription_id, next_frame),
     ):
         ack = await next_frame()
-        assert ack["method"] == ACK_METHOD
         assert ack["params"]["notifications"] == {}
-        # Nothing was honoured, so nothing can ever be sent: graceful close.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(next_frame(), QUIET_PERIOD)
+
+
+async def test_unpublished_change_is_reconciled_from_the_store(harness: PushHarness) -> None:
+    task = await harness.store.create_task()
+    # A second store on the same file without an event sink = another process.
+    other_process = SqliteTaskStore(harness.db_path)
+    async with (
+        client_for(harness, declare_tasks=True) as client,
+        client.listen({TASK_IDS_FILTER_KEY: [task.task_id]}) as (subscription_id, next_frame),
+    ):
+        assert (await next_frame())["method"] == ACK_METHOD
+        assert (await next_frame())["params"]["status"] == "working"
+
+        await other_process.update_task(task.task_id, status=TASK_STATUS_COMPLETED)
+        done = await next_frame()
+        assert done["method"] == TASKS_NOTIFICATION
+        assert done["params"]["status"] == TASK_STATUS_COMPLETED
+        assert (await next_frame())["id"] == subscription_id
+
+
+async def test_vanished_task_is_no_longer_watched(harness: PushHarness) -> None:
+    task = await harness.store.create_task()
+    other_process = SqliteTaskStore(harness.db_path)
+    async with (
+        client_for(harness, declare_tasks=True) as client,
+        client.listen({TASK_IDS_FILTER_KEY: [task.task_id]}) as (subscription_id, next_frame),
+    ):
+        assert (await next_frame())["method"] == ACK_METHOD
+        assert (await next_frame())["params"]["status"] == "working"
+
+        # Deleted behind the server's back (no event): the stream must not hang.
+        assert await other_process.delete_task(task.task_id)
         closing = await next_frame()
         assert closing["id"] == subscription_id
 
@@ -386,6 +443,24 @@ async def test_store_publishes_status_and_message_changes(tmp_path: Path) -> Non
     await store.update_task(task.task_id, status_message="late")
 
     assert seen == [TaskChanged(task.task_id), TaskChanged(task.task_id)]
+
+
+async def test_store_publishes_delete_and_sweep(tmp_path: Path) -> None:
+    bus = InMemoryTaskEventBus()
+    seen: list[TaskChanged] = []
+    bus.subscribe(seen.append)
+    store = SqliteTaskStore(tmp_path / "tasks.db", events=bus)
+
+    gone = await store.create_task()
+    assert await store.delete_task(gone.task_id)
+    assert not await store.delete_task(gone.task_id)  # nothing removed: no event
+
+    # A 'working' row owned by a process that no longer exists.
+    dead = await store.create_task(owner_pid=2**22 + 12345, owner_token="1.000000")
+    assert store.sweep_stale_working("lost") == 1
+    await _until(lambda: len(seen) == 2)
+
+    assert seen == [TaskChanged(gone.task_id), TaskChanged(dead.task_id)]
 
 
 async def test_bus_isolates_a_raising_listener() -> None:
@@ -422,3 +497,78 @@ def test_every_server_serves_task_push(
 
     assert server.get_request_handler(SUBSCRIPTIONS_LISTEN_METHOD) is not None
     assert TASKS_EXTENSION in server.extensions
+
+
+async def _until(condition: Callable[[], bool], timeout: float = FRAME_TIMEOUT) -> None:
+    """Wait until *condition* holds (polling the event loop)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not condition():
+        assert loop.time() < deadline, "condition not reached in time"
+        await asyncio.sleep(0.01)
+
+
+# --------------------------------------------------------------------------- #
+# Backlog overflow: slot freed at once, abnormal end
+# --------------------------------------------------------------------------- #
+
+
+class _WedgedSession:
+    """A session whose transport stops accepting frames after the first *free* ones."""
+
+    def __init__(self, free: int) -> None:
+        self.client_capabilities = type("Caps", (), {"extensions": {TASKS_EXTENSION: {}}})()
+        self.sent: list[Any] = []
+        self.unwedge = asyncio.Event()
+        self._free = free
+
+    async def send_notification(self, notification: Any, related_request_id: Any = None) -> None:
+        self.sent.append(notification)
+        if len(self.sent) > self._free:
+            await self.unwedge.wait()
+
+
+class _ChangingRenderer:
+    """Renders one working task whose ``lastUpdatedAt`` moves on every read."""
+
+    def __init__(self, task_id: str) -> None:
+        self._task_id = task_id
+        self._reads = count()
+
+    async def render_task(self, task_id: str) -> GetTaskResult | None:
+        if task_id != self._task_id:
+            return None
+        stamp = f"2026-12-06T00:00:{next(self._reads):02d}+00:00"
+        return GetTaskResult(
+            task_id=task_id, status="working", created_at=stamp, last_updated_at=stamp
+        )
+
+
+async def test_overflow_frees_the_slot_and_ends_the_stream_abnormally() -> None:
+    bus = InMemoryTaskEventBus()
+    handler = TasksListenHandler(
+        _ChangingRenderer("t1"), bus, max_buffered_events=1, reconcile_interval=60
+    )
+    # Ack and snapshot go through; the first pushed frame wedges the transport.
+    session = _WedgedSession(free=2)
+    ctx = type("Ctx", (), {"protocol_version": PROTOCOL, "request_id": 7, "session": session})()
+    params = SubscriptionsListenRequestParams.model_validate(
+        {"notifications": {TASK_IDS_FILTER_KEY: ["t1"]}}
+    )
+    stream = asyncio.create_task(handler(ctx, params))
+    await _until(lambda: len(session.sent) == 2)
+    assert handler.open_streams == 1
+
+    await bus.publish(TaskChanged("t1"))  # handler takes it and wedges in the send
+    await _until(lambda: len(session.sent) == 3)
+    await bus.publish(TaskChanged("t1"))  # fills the one-slot backlog
+    await bus.publish(TaskChanged("t1"))  # overflow
+    # The slot is free although the handler is still wedged in the transport.
+    assert handler.open_streams == 0
+    assert not stream.done()
+
+    session.unwedge.set()
+    # No successful SubscriptionsListenResult: an error the client sees.
+    with pytest.raises(MCPError) as raised:
+        await asyncio.wait_for(stream, FRAME_TIMEOUT)
+    assert raised.value.error.code == INTERNAL_ERROR

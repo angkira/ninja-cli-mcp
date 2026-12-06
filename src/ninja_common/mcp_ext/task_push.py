@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 import anyio
 import anyio.lowlevel
+import anyio.streams.memory
 from mcp.server.mcpserver import require_client_extension
 from mcp.shared.exceptions import MCPError
 from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
@@ -80,6 +81,11 @@ DEFAULT_MAX_BUFFERED_EVENTS: Final = 1024
 
 #: Default cap on concurrently open listen streams per handler.
 DEFAULT_MAX_SUBSCRIPTIONS: Final = 1024
+
+#: Seconds a stream waits for a store event before re-reading its pending tasks.
+#: Catches changes that publish nothing: lazy TTL expiry, writes by another
+#: process sharing ``NINJA_TASKS_DB``, or a custom store without an event sink.
+DEFAULT_RECONCILE_INTERVAL_SECONDS: Final = 5.0
 
 TaskChangedListener = Callable[[TaskChanged], None]
 """Synchronous, non-raising subscriber invoked on the publisher's event loop."""
@@ -189,16 +195,28 @@ class TasksListenHandler:
     1. acknowledgement (always the first frame);
     2. one snapshot per honoured task — closes the race between ``tools/call``
        returning the handle and the stream opening;
-    3. one frame per subsequent change (status or status message);
-    4. once every honoured task is terminal nothing can change any more, so the
-       handler ends the stream gracefully with a ``SubscriptionsListenResult``.
-       A client disconnect cancels the handler instead (abrupt close).
+    3. one frame per subsequent change (status or status message), driven by
+       store events and, every ``reconcile_interval`` seconds without one, by
+       re-reading the pending tasks; a task that vanished (deleted, expired) is
+       no longer watched;
+    4. once every watched task is terminal or gone nothing can change any more,
+       so the handler ends the stream gracefully with a
+       ``SubscriptionsListenResult``.
+
+    A stream that watches **no** task (no ``taskIds``, or only unknown ids)
+    stays open after the acknowledgement until the client cancels it, as the
+    core spec describes — closing at once would make a generic client that
+    re-listens on close spin. A client disconnect cancels the handler (abrupt
+    close). A backlog overflow ends the stream with ``-32603`` rather than a
+    successful result, so the client knows to re-listen or poll.
 
     Args:
         renderer: Produces the ``tasks/get`` view of a task.
         events: Bus the task store publishes :class:`TaskChanged` on.
         max_buffered_events: Per-stream backlog before a stalled stream is ended.
         max_subscriptions: Concurrent stream cap (``-32603`` beyond it).
+        reconcile_interval: Seconds without an event before pending tasks are
+            re-read from the store.
     """
 
     def __init__(
@@ -208,7 +226,10 @@ class TasksListenHandler:
         *,
         max_buffered_events: int = DEFAULT_MAX_BUFFERED_EVENTS,
         max_subscriptions: int = DEFAULT_MAX_SUBSCRIPTIONS,
+        reconcile_interval: float = DEFAULT_RECONCILE_INTERVAL_SECONDS,
     ) -> None:
+        if reconcile_interval <= 0:
+            raise ValueError(f"reconcile_interval must be positive, got {reconcile_interval}")
         if max_buffered_events <= 0:
             raise ValueError(f"max_buffered_events must be positive, got {max_buffered_events}")
         if max_subscriptions <= 0:
@@ -217,7 +238,16 @@ class TasksListenHandler:
         self._events = events
         self._max_buffered_events = max_buffered_events
         self._max_subscriptions = max_subscriptions
-        self._open_streams = 0
+        self._reconcile_interval = reconcile_interval
+        # One entry per open stream, keyed by its buffer: an overflowing stream
+        # frees its slot from ``deliver`` even if its handler is wedged in a
+        # transport write (mirrors the SDK's ``ListenHandler``).
+        self._streams: set[anyio.streams.memory.MemoryObjectSendStream[TaskChanged]] = set()
+
+    @property
+    def open_streams(self) -> int:
+        """Number of listen streams currently holding a subscription slot."""
+        return len(self._streams)
 
     async def __call__(
         self,
@@ -233,7 +263,7 @@ class TasksListenHandler:
         wanted = requested_task_ids(params.notifications)
         if wanted is not None:
             require_client_extension(ctx, TASKS_EXTENSION_ID)
-        if self._open_streams >= self._max_subscriptions:
+        if len(self._streams) >= self._max_subscriptions:
             raise MCPError(INTERNAL_ERROR, "Subscription limit reached")
 
         meta: dict[str, Any] = {SUBSCRIPTION_ID_META_KEY: subscription_id}
@@ -249,12 +279,13 @@ class TasksListenHandler:
                 pass  # the stream is unwinding
             except anyio.WouldBlock:
                 logger.warning("listen stream %r backlog full; ending it", subscription_id)
+                self._streams.discard(send)
                 send.close()
 
         # Subscribe before rendering snapshots so no change between the
         # snapshot read and the first event read is lost.
         unsubscribe = self._events.subscribe(deliver)
-        self._open_streams += 1
+        self._streams.add(send)
         try:
             snapshots: dict[str, GetTaskResult] = {}
             for task_id in wanted or ():
@@ -263,36 +294,52 @@ class TasksListenHandler:
                     snapshots[task_id] = state
 
             await self._send(ctx, self._acknowledgement(list(snapshots), meta), subscription_id)
+            if not snapshots:
+                # Nothing to report on, ever: hold the stream open (keepalives
+                # come from the transport) until the client cancels it.
+                await anyio.sleep_forever()
 
             last_sent: dict[str, tuple[str, str | None, str]] = {}
-            pending = set(snapshots)
+            pending: set[str] = set()
             for task_id, state in snapshots.items():
                 await self._send(ctx, task_notification(state, meta), subscription_id)
                 last_sent[task_id] = _state_key(state)
+                if not is_terminal(state.status):
+                    pending.add(task_id)
+
+            async def refresh(task_id: str) -> None:
+                """Re-read *task_id*; emit a frame if it changed, stop watching if done."""
+                state = await self._renderer.render_task(task_id)
+                if state is None:
+                    pending.discard(task_id)  # deleted or expired: no longer watched
+                    return
+                key = _state_key(state)
+                if last_sent.get(task_id) != key:
+                    await self._send(ctx, task_notification(state, meta), subscription_id)
+                    last_sent[task_id] = key
                 if is_terminal(state.status):
                     pending.discard(task_id)
 
             while pending:
-                try:
-                    event = await recv.receive()
-                except anyio.EndOfStream:
-                    break  # backlog overflow closed the buffer
-                if event.task_id not in pending:
-                    continue
-                state = await self._renderer.render_task(event.task_id)
-                if state is None:
-                    pending.discard(event.task_id)  # expired or deleted
-                    continue
-                key = _state_key(state)
-                if last_sent.get(event.task_id) == key:
-                    continue
-                await self._send(ctx, task_notification(state, meta), subscription_id)
-                last_sent[event.task_id] = key
-                if is_terminal(state.status):
-                    pending.discard(event.task_id)
+                event: TaskChanged | None = None
+                with anyio.move_on_after(self._reconcile_interval):
+                    try:
+                        event = await recv.receive()
+                    except anyio.EndOfStream:
+                        # Only ``deliver`` closes the buffer, and only on overflow:
+                        # end abnormally so the client re-listens or polls.
+                        raise MCPError(
+                            INTERNAL_ERROR,
+                            "Listen stream backlog overflowed; re-listen or poll tasks/get",
+                        ) from None
+                if event is None:
+                    for task_id in sorted(pending):  # reconcile: nothing was published
+                        await refresh(task_id)
+                elif event.task_id in pending:
+                    await refresh(event.task_id)
         finally:
             unsubscribe()
-            self._open_streams -= 1
+            self._streams.discard(send)
             send.close()
             recv.close()
         return SubscriptionsListenResult(_meta=meta)
@@ -330,6 +377,7 @@ class TasksListenHandler:
 __all__ = [
     "DEFAULT_MAX_BUFFERED_EVENTS",
     "DEFAULT_MAX_SUBSCRIPTIONS",
+    "DEFAULT_RECONCILE_INTERVAL_SECONDS",
     "SUBSCRIPTIONS_LISTEN_METHOD",
     "TASK_IDS_FILTER_KEY",
     "InMemoryTaskEventBus",
