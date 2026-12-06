@@ -286,6 +286,10 @@ async def test_listen_pushes_full_task_state_until_completed(harness: PushHarnes
             assert snapshot["params"]["status"] == "working"
             assert snapshot["params"]["_meta"][SUBSCRIPTION_ID_KEY] == subscription_id
 
+            # Changes to a task nobody subscribed to produce no frame on this stream.
+            other = await harness.store.create_task()
+            await harness.store.update_task(other.task_id, status_message="unrelated")
+
             # A status-message (progress) update is pushed too.
             await harness.store.update_task(task_id, status_message="halfway")
             progress = await next_frame()

@@ -238,8 +238,11 @@ class TasksListenHandler:
 
         meta: dict[str, Any] = {SUBSCRIPTION_ID_META_KEY: subscription_id}
         send, recv = anyio.create_memory_object_stream[TaskChanged](self._max_buffered_events)
+        watched = frozenset(wanted or ())
 
         def deliver(event: TaskChanged) -> None:
+            if event.task_id not in watched:
+                return  # other tasks' churn must not fill this stream's backlog
             try:
                 send.send_nowait(event)
             except anyio.ClosedResourceError:
