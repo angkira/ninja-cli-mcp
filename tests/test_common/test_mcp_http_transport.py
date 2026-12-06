@@ -418,6 +418,9 @@ async def test_bridge_state_answers_every_pending_request_on_transport_error() -
         ("tools/call", {"name": "echo"}, "echo"),
         ("prompts/get", {"name": "p"}, "p"),
         ("resources/read", {"uri": "file:///x"}, "file:///x"),
+        ("tasks/get", {"taskId": "t-1"}, "t-1"),
+        ("tasks/update", {"taskId": "t-2"}, "t-2"),
+        ("tasks/cancel", {"taskId": "t-3"}, "t-3"),
     ],
 )
 async def test_state_stamps_modern_headers_from_body(

@@ -21,6 +21,7 @@ import logging
 import os
 import sys
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, BinaryIO, Final, NoReturn, cast
 from urllib.parse import urlparse
 
@@ -50,6 +51,8 @@ from mcp_types import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from anyio.streams.memory import MemoryObjectSendStream
 
 
@@ -75,6 +78,16 @@ BRIDGE_READ_TIMEOUT_S: Final[float | None] = None
 
 #: After stdin closes, how long to wait for answers to in-flight requests.
 BRIDGE_DRAIN_TIMEOUT_S: Final = 30.0
+
+#: Tasks-extension methods (SEP-2663) whose ``Mcp-Name`` is the task id.
+TASK_NAME_BEARING_METHODS: Final[Mapping[str, str]] = MappingProxyType(
+    {"tasks/get": "taskId", "tasks/update": "taskId", "tasks/cancel": "taskId"}
+)
+
+#: Method -> params key mirrored as ``Mcp-Name``: the SDK's table plus tasks.
+BRIDGE_NAME_BEARING_METHODS: Final[Mapping[str, str]] = MappingProxyType(
+    {**NAME_BEARING_METHODS, **TASK_NAME_BEARING_METHODS}
+)
 
 #: HTTP status a Streamable HTTP server answers for a session it no longer knows.
 SESSION_GONE_STATUS: Final = 404
@@ -217,7 +230,7 @@ class BridgeState:
             return self._with_headers(item, self._legacy_headers())
 
         headers = {MCP_PROTOCOL_VERSION_HEADER: modern, MCP_METHOD_HEADER: message.method}
-        name_key = NAME_BEARING_METHODS.get(message.method)
+        name_key = BRIDGE_NAME_BEARING_METHODS.get(message.method)
         params = message.params
         if name_key is not None and isinstance(params, dict):
             name = params.get(name_key)
