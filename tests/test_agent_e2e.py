@@ -411,7 +411,7 @@ def test_smoke_run_and_diagnose_real_project_linting():
         [
             "run-and-diagnose",
             "--command",
-            "uv run ruff check src/ninja_agent",
+            "uv run --frozen ruff check src/ninja_agent",
             "--repo-root",
             str(REPO_ROOT),
             "--json",

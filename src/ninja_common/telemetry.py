@@ -95,10 +95,15 @@ def telemetry_requested(environ: Mapping[str, str]) -> bool:
 
 
 def _skip(reason: str) -> None:
-    """Log once, at debug, why telemetry stays a no-op."""
+    """Log once, at debug, why telemetry stays a no-op (export was not requested)."""
     if not _state["skip_logged"]:
         _state["skip_logged"] = True
         logger.debug("OpenTelemetry export disabled: %s", reason)
+
+
+def _requested_but_unavailable(reason: str) -> None:
+    """Warn that the environment asked for export but it could not be set up."""
+    logger.warning("OpenTelemetry export requested but not enabled: %s", reason)
 
 
 def _requested_exporters(environ: Mapping[str, str]) -> list[str]:
@@ -165,8 +170,11 @@ def configure_telemetry(
     """Install an exporting tracer provider when the operator configured one.
 
     Safe to call from every server entry point (stdio and HTTP): it never
-    raises for a missing extra or an unset environment, and only the first
-    successful global installation takes effect.
+    raises — a missing extra, an unsupported exporter or any failure while
+    building the exporter/provider is logged at WARNING (export was requested
+    but is off) and the server starts without telemetry. Without ``OTEL_*``
+    configuration it logs once at debug. Only the first successful global
+    installation takes effect.
 
     Args:
         service_name: ``service.name`` resource attribute (e.g. ``ninja-coder``).
@@ -192,18 +200,25 @@ def configure_telemetry(
         from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
         span_exporters = [exporter] if exporter is not None else _exporters_from_env(env)
+        if not span_exporters:
+            _requested_but_unavailable(
+                f"no supported exporter in {TRACES_EXPORTER_ENV}={env.get(TRACES_EXPORTER_ENV)!r}"
+            )
+            return None
+        provider = TracerProvider(resource=Resource.create({SERVICE_NAME: service_name}))
+        for span_exporter in span_exporters:
+            provider.add_span_processor(BatchSpanProcessor(span_exporter))
+        if install_global:
+            trace.set_tracer_provider(provider)
     except ImportError as exc:
-        _skip(f"install the 'otel' extra (ninja-mcp[otel]) to export traces ({exc})")
+        _requested_but_unavailable(
+            f"install the 'otel' extra (ninja-mcp[otel]) to export traces ({exc})"
+        )
         return None
-    if not span_exporters:
-        _skip(f"no supported exporter in {TRACES_EXPORTER_ENV}={env.get(TRACES_EXPORTER_ENV)!r}")
+    except Exception as exc:  # startup boundary: telemetry must never stop a server
+        _requested_but_unavailable(f"{type(exc).__name__}: {exc}")
         return None
-
-    provider = TracerProvider(resource=Resource.create({SERVICE_NAME: service_name}))
-    for span_exporter in span_exporters:
-        provider.add_span_processor(BatchSpanProcessor(span_exporter))
     if install_global:
-        trace.set_tracer_provider(provider)
         _state["configured"] = True
         logger.info("OpenTelemetry trace export enabled for %s", service_name)
     return provider
@@ -242,31 +257,51 @@ def job_span(
 
 
 def with_trace_context(env: Mapping[str, str] | None) -> dict[str, str] | None:
-    """Return *env* with the current W3C trace context as ``TRACEPARENT``/``TRACESTATE``.
+    """Return the child environment carrying the right W3C trace context.
 
     Follows the environment-variable carrier convention so a spawned CLI that
-    understands it joins the current trace. With no valid current span the
-    environment is returned unchanged (``None`` stays ``None``: inherit).
+    understands it joins the current trace:
+
+    * **Recording span** (telemetry configured and a span is active):
+      ``TRACEPARENT``/``TRACESTATE`` are set from the current context; a stale
+      ``TRACESTATE`` is dropped when the context has none.
+    * **Otherwise** (telemetry off, no span): nothing is injected, and a
+      ``TRACEPARENT``/``TRACESTATE`` inherited from the server's own
+      environment is removed — unless that ``TRACEPARENT`` is exactly what the
+      current context propagates, i.e. still valid for it. A child is never
+      parented under a trace the server itself is not part of.
 
     Args:
         env: Complete child environment, or ``None`` to inherit ``os.environ``.
 
     Returns:
-        The environment to spawn the child with.
+        The environment to spawn the child with (``None``: inherit unchanged).
     """
+    base: Mapping[str, str] = os.environ if env is None else env
     carrier: dict[str, str] = {}
     propagate.inject(carrier)
-    traceparent = carrier.get(_TRACEPARENT_KEY)
-    if not traceparent:
-        return None if env is None else dict(env)
-    child = dict(os.environ if env is None else env)
-    child[TRACEPARENT_ENV] = traceparent
-    tracestate = carrier.get(_TRACESTATE_KEY)
-    if tracestate:
-        child[TRACESTATE_ENV] = tracestate
-    else:
-        # Never hand a child a tracestate belonging to some other trace.
-        child.pop(TRACESTATE_ENV, None)
+    current = carrier.get(_TRACEPARENT_KEY)
+
+    if current and trace.get_current_span().is_recording():
+        child = dict(base)
+        child[TRACEPARENT_ENV] = current
+        tracestate = carrier.get(_TRACESTATE_KEY)
+        if tracestate:
+            child[TRACESTATE_ENV] = tracestate
+        else:
+            # Never hand a child a tracestate belonging to some other trace.
+            child.pop(TRACESTATE_ENV, None)
+        return child
+
+    inherited = base.get(TRACEPARENT_ENV)
+    stale = (inherited is not None and inherited != current) or (
+        inherited is None and TRACESTATE_ENV in base
+    )
+    if not stale:
+        return None if env is None else dict(base)
+    child = dict(base)
+    child.pop(TRACEPARENT_ENV, None)
+    child.pop(TRACESTATE_ENV, None)
     return child
 
 

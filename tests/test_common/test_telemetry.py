@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import functools
+import logging
 import sys
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from opentelemetry import context as otel_context
+from opentelemetry import trace
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
 from ninja_common import telemetry
 from ninja_common.jobs import JobManager
@@ -39,8 +43,7 @@ if TYPE_CHECKING:
 
 ENDPOINT_ENV = {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318"}
 PRINT_TRACE_ENV = (
-    "import os; print(os.environ.get('TRACEPARENT', ''));"
-    " print(os.environ.get('TRACESTATE', ''))"
+    "import os; print(os.environ.get('TRACEPARENT', '')); print(os.environ.get('TRACESTATE', ''))"
 )
 
 
@@ -96,10 +99,64 @@ def test_noop_without_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert configure_telemetry("ninja-test", environ={}) is None
 
 
-def test_missing_extra_is_a_noop_not_a_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_extra_is_a_noop_not_a_crash(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     # A ``None`` entry makes ``import opentelemetry.sdk.trace`` raise ImportError.
     monkeypatch.setitem(sys.modules, "opentelemetry.sdk.trace", None)
-    assert configure_telemetry("ninja-test", environ=ENDPOINT_ENV, install_global=False) is None
+    with caplog.at_level(logging.WARNING, logger=telemetry.__name__):
+        assert configure_telemetry("ninja-test", environ=ENDPOINT_ENV, install_global=False) is None
+    # Export was requested by env, so the failure is visible, not silent.
+    assert any(
+        record.levelno == logging.WARNING and "otel" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_exporter_build_failure_never_crashes_startup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(_environ: object) -> object:
+        raise RuntimeError("bad OTEL_EXPORTER_OTLP_HEADERS")
+
+    monkeypatch.setattr(telemetry, "_otlp_exporter", broken)
+    with caplog.at_level(logging.WARNING, logger=telemetry.__name__):
+        assert configure_telemetry("ninja-test", environ=ENDPOINT_ENV, install_global=False) is None
+    assert any(
+        record.levelno == logging.WARNING
+        and "bad OTEL_EXPORTER_OTLP_HEADERS" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_provider_install_failure_never_crashes_startup(
+    monkeypatch: pytest.MonkeyPatch, exporter: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    def refuse(_provider: object) -> None:
+        raise RuntimeError("provider refused")
+
+    monkeypatch.setattr(telemetry.trace, "set_tracer_provider", refuse)
+    monkeypatch.setitem(telemetry._state, "configured", False)
+    with caplog.at_level(logging.WARNING, logger=telemetry.__name__):
+        assert configure_telemetry("ninja-test", environ=ENDPOINT_ENV, exporter=exporter) is None
+    assert telemetry._state["configured"] is False
+    assert any("provider refused" in record.getMessage() for record in caplog.records)
+
+
+def test_no_env_logs_nothing_above_debug(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.DEBUG, logger=telemetry.__name__):
+        assert configure_telemetry("ninja-test", environ={}, install_global=False) is None
+    assert all(record.levelno <= logging.DEBUG for record in caplog.records)
+
+
+def test_installed_otlp_exporters_import_cleanly() -> None:
+    # Guards the venv against an opentelemetry-api / -sdk version skew (the
+    # grpc exporter import broke with api 1.46.1 against sdk 1.45.2).
+    from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter as Grpc
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter as Http
+
+    assert Grpc is not None
+    assert Http is not None
 
 
 def test_global_install_happens_once(monkeypatch: pytest.MonkeyPatch, exporter: Any) -> None:
@@ -159,7 +216,9 @@ def test_only_unsupported_exporters_is_a_noop() -> None:
 async def test_job_span_recorded_and_traceparent_reaches_subprocess(
     provider: TracerProvider, exporter: Any
 ) -> None:
-    with job_span("job-1", module="coder", tool="coder_simple_task", tracer_provider=provider) as span:
+    with job_span(
+        "job-1", module="coder", tool="coder_simple_task", tracer_provider=provider
+    ) as span:
         child = await run_cancellable([sys.executable, "-c", PRINT_TRACE_ENV], timeout=30)
         context = span.get_span_context()
 
@@ -252,12 +311,77 @@ async def test_tasks_extension_runs_each_task_in_a_job_span(
 # --------------------------------------------------------------------------- #
 
 
-def test_with_trace_context_is_a_passthrough_without_a_span() -> None:
+def test_with_trace_context_is_a_passthrough_without_a_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(TRACEPARENT_ENV, raising=False)
+    monkeypatch.delenv(TRACESTATE_ENV, raising=False)
     assert with_trace_context(None) is None
     env = {"PATH": "/bin"}
     result = with_trace_context(env)
     assert result == env
     assert result is not env
+
+
+FOREIGN_TRACEPARENT = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+
+
+def test_no_injection_when_telemetry_is_off() -> None:
+    # Global provider is the API no-op: spans are not recording.
+    with job_span("job-off", module="coder", tool="coder_simple_task") as span:
+        assert not span.is_recording()
+        result = with_trace_context({"PATH": "/bin"})
+    assert result == {"PATH": "/bin"}
+
+
+def test_no_injection_from_a_propagated_but_unrecorded_context() -> None:
+    # Telemetry off, but the request carried a traceparent in _meta: the
+    # context is valid yet nothing records it, so children must not join it.
+    remote = SpanContext(
+        trace_id=0x1234,
+        span_id=0x5678,
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+    )
+    token = otel_context.attach(trace.set_span_in_context(NonRecordingSpan(remote)))
+    try:
+        result = with_trace_context({"PATH": "/bin"})
+    finally:
+        otel_context.detach(token)
+    assert result == {"PATH": "/bin"}
+
+
+def test_inherited_traceparent_is_stripped_when_not_valid_for_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Explicit child env carrying the server's own (foreign) trace context.
+    explicit = with_trace_context(
+        {"PATH": "/bin", TRACEPARENT_ENV: FOREIGN_TRACEPARENT, TRACESTATE_ENV: "v=1"}
+    )
+    assert explicit == {"PATH": "/bin"}
+
+    # Inherited environment (env=None): the copy drops the server's variables.
+    monkeypatch.setenv(TRACEPARENT_ENV, FOREIGN_TRACEPARENT)
+    monkeypatch.setenv(TRACESTATE_ENV, "v=1")
+    inherited = with_trace_context(None)
+    assert inherited is not None
+    assert TRACEPARENT_ENV not in inherited
+    assert TRACESTATE_ENV not in inherited
+
+
+def test_inherited_traceparent_matching_current_context_is_kept() -> None:
+    parent = SpanContext(
+        trace_id=0x0AF7651916CD43DD8448EB211C80319C,
+        span_id=0xB7AD6B7169203331,
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+    )
+    token = otel_context.attach(trace.set_span_in_context(NonRecordingSpan(parent)))
+    try:
+        result = with_trace_context({"PATH": "/bin", TRACEPARENT_ENV: FOREIGN_TRACEPARENT})
+    finally:
+        otel_context.detach(token)
+    assert result == {"PATH": "/bin", TRACEPARENT_ENV: FOREIGN_TRACEPARENT}
 
 
 def test_with_trace_context_drops_a_foreign_tracestate(provider: TracerProvider) -> None:

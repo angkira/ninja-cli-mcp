@@ -13,6 +13,7 @@ database keeps snake_case columns and the models serialize to camelCase.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -241,6 +242,8 @@ class SqliteTaskStore:
         self._db_path = _resolve_db_path(db_path)
         self._page_size = page_size
         self._events = events
+        # Strong references to publishes scheduled from synchronous methods.
+        self._announcements: set[asyncio.Task[None]] = set()
         self._lock = threading.Lock()
         self._update_events: dict[str, anyio.Event] = {}
         if self._db_path != ":memory:" and not self._db_path.startswith("file::memory:"):
@@ -545,7 +548,10 @@ class SqliteTaskStore:
         """Delete *task_id*; return whether a row was removed."""
         with self._lock, self._conn:
             cursor = self._conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
-            return cursor.rowcount > 0
+            removed = cursor.rowcount > 0
+        if removed and self._events is not None:
+            await self._events.publish(TaskChanged(task_id=task_id))
+        return removed
 
     def sweep_stale_working(self, marker: str) -> int:
         """Reconcile stale ``working`` tasks belonging to dead owners to terminal ``failed``.
@@ -585,7 +591,7 @@ class SqliteTaskStore:
 
         # Step 3: Optimistically sweep confirmed dead tasks.
         now = datetime.now(UTC).isoformat()
-        total_swept = 0
+        swept_ids: list[str] = []
         with self._lock, self._conn:
             for task_id, owner_pid, owner_token in dead_candidates:
                 cursor = self._conn.execute(
@@ -611,9 +617,30 @@ class SqliteTaskStore:
                         owner_token,
                     ),
                 )
-                total_swept += cursor.rowcount
+                if cursor.rowcount > 0:
+                    swept_ids.append(task_id)
 
-        return total_swept
+        self._announce_from_sync(swept_ids)
+        return len(swept_ids)
+
+    def _announce_from_sync(self, task_ids: list[str]) -> None:
+        """Publish :class:`TaskChanged` for *task_ids* from synchronous code.
+
+        Listen streams live on the event loop, so publishing is scheduled on the
+        running loop. Called off-loop (e.g. the startup sweep before the server
+        serves) there is no in-process listener to tell; open streams also
+        reconcile from the store periodically.
+        """
+        if self._events is None or not task_ids:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for task_id in task_ids:
+            announcement = loop.create_task(self._events.publish(TaskChanged(task_id=task_id)))
+            self._announcements.add(announcement)
+            announcement.add_done_callback(self._announcements.discard)
 
     async def wait_for_update(self, task_id: str) -> None:
         """Block until *task_id* next changes status."""
