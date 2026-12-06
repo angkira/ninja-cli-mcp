@@ -24,7 +24,7 @@ MCP uses **stdio (standard input/output)** for communication:
 - **Protocol**: JSON-RPC 2.0 over stdio
 
 stdio is the default transport. One process can also serve HTTP: streamable HTTP
-at `/mcp` (`2026-07-28`) plus legacy SSE at `/sse` + `/messages`, on one port.
+at `/mcp` (`2026-07-28`, the only HTTP transport) with a `/healthz` probe.
 See [MCP_PROTOCOL_2026.md](MCP_PROTOCOL_2026.md) for the transports, the
 capability matrix, and the Skills/Tasks extensions.
 
