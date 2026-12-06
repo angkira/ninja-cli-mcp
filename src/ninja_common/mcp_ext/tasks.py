@@ -53,6 +53,7 @@ from ninja_common.mcp_ext.models import (
 )
 from ninja_common.mcp_ext.protocol import PROTOCOL_2026, TASKS_EXTENSION_ID, has_client_extension
 from ninja_common.mcp_tasks import TaskCancelledError, request_cancel, task_scope
+from ninja_common.telemetry import job_span
 
 
 if TYPE_CHECKING:
@@ -131,6 +132,8 @@ class TasksExtension(Extension):
         cancel_wait_seconds: How long ``tasks/cancel`` waits for the running
             work to observe the cancellation before recording ``cancelled``
             itself.
+        module: Server module name recorded on the ``ninja.job`` span of
+            every task run (``ninja.module``).
     """
 
     identifier = TASKS_EXTENSION_ID
@@ -143,6 +146,7 @@ class TasksExtension(Extension):
         poll_interval_ms: int = 500,
         ttl_ms: int | None = None,
         cancel_wait_seconds: float = 15.0,
+        module: str | None = None,
     ) -> None:
         if poll_interval_ms <= 0:
             raise ValueError(f"poll_interval_ms must be positive, got {poll_interval_ms}")
@@ -153,6 +157,7 @@ class TasksExtension(Extension):
         self._poll_interval_ms = poll_interval_ms
         self._ttl_ms = ttl_ms
         self._cancel_wait_seconds = cancel_wait_seconds
+        self._module = module
         # Strong references keep detached work alive; asyncio only holds weak ones.
         self._running: set[asyncio.Task[None]] = set()
         self._handles: dict[str, asyncio.Task[None]] = {}
@@ -216,7 +221,7 @@ class TasksExtension(Extension):
 
         task = await self._store.create_task(ttl_ms=self._ttl_ms)
         background = asyncio.create_task(
-            self._execute(task.task_id, ctx, call_next),
+            self._execute(task.task_id, ctx, call_next, tool=params.name),
             name=f"mcp-task-{task.task_id}",
         )
         self._running.add(background)
@@ -232,9 +237,20 @@ class TasksExtension(Extension):
     ) -> GetTaskResult:
         """Return the state of one task, including its payload or failure."""
         self._require_support(ctx)
-        task = await self._store.get_task(params.task_id)
-        if task is None:
+        state = await self.render_task(params.task_id)
+        if state is None:
             raise self._unknown_task(params.task_id)
+        return state
+
+    async def render_task(self, task_id: str) -> GetTaskResult | None:
+        """Return the ``tasks/get`` view of *task_id*, or ``None`` if unknown or expired.
+
+        The single renderer behind both polling (``tasks/get``) and push
+        (``notifications/tasks``), so the two can never disagree.
+        """
+        task = await self._store.get_task(task_id)
+        if task is None:
+            return None
         return await self.get_task_result(task)
 
     async def _handle_update(
@@ -344,12 +360,15 @@ class TasksExtension(Extension):
         task_id: str,
         ctx: ServerRequestContext[Any, Any],
         call_next: CallNext,
+        *,
+        tool: str,
     ) -> None:
         """Run the real tool handler for *task_id* and record its outcome."""
         try:
             try:
-                async with task_scope(task_id):
-                    result = await call_next(ctx)
+                with job_span(task_id, module=self._module, tool=tool):
+                    async with task_scope(task_id):
+                        result = await call_next(ctx)
             except TaskCancelledError:
                 logger.info("Task %s observed its cancellation", task_id)
                 await self._mark_cancelled(task_id)

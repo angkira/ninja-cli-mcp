@@ -13,7 +13,10 @@ few lines:
 * :func:`resource_handlers` serves a catalog through the base Resources
   primitive (``resources/list``, ``resources/read``);
 * :func:`build_protocol_extensions` assembles the Skills and Tasks extensions
-  for one server from a single durable task store.
+  for one server from a single durable task store, plus the
+  ``subscriptions/listen`` handler that pushes ``notifications/tasks`` from
+  the store's event bus (a spec method, so it is passed to ``Server(...)``
+  like the resource handlers rather than bound through ``methods()``).
 
 Clients that did not declare an extension keep the plain synchronous surface:
 Skills methods are 2026-07-28 only, and the Tasks interceptor passes calls
@@ -35,6 +38,7 @@ from mcp import types
 from mcp.shared.exceptions import MCPError
 
 from ninja_common.mcp_ext.skills import SkillCatalog, SkillsExtension
+from ninja_common.mcp_ext.task_push import TasksListenHandler
 from ninja_common.mcp_ext.tasks import TasksExtension
 
 
@@ -43,6 +47,7 @@ if TYPE_CHECKING:
 
     from mcp.server.context import ServerRequestContext
 
+    from ninja_common.mcp_ext.task_push import TaskEventBus
     from ninja_common.mcp_ext.tasks_store import TaskStore
 
 
@@ -172,6 +177,8 @@ class ProtocolExtensions:
         tasks_ext: The ``io.modelcontextprotocol/tasks`` extension.
         on_list_resources: ``resources/list`` handler.
         on_read_resource: ``resources/read`` handler.
+        on_subscriptions_listen: ``subscriptions/listen`` handler pushing
+            ``notifications/tasks`` for the ``taskIds`` filter.
     """
 
     catalog: SkillCatalog
@@ -179,6 +186,7 @@ class ProtocolExtensions:
     tasks_ext: TasksExtension
     on_list_resources: OnListResources
     on_read_resource: OnReadResource
+    on_subscriptions_listen: TasksListenHandler
 
 
 def build_protocol_extensions(
@@ -186,6 +194,7 @@ def build_protocol_extensions(
     store: TaskStore,
     task_tools: Iterable[str],
     *,
+    task_events: TaskEventBus,
     poll_interval_ms: int = 500,
 ) -> ProtocolExtensions:
     """Assemble the extensions served by *module*.
@@ -195,19 +204,26 @@ def build_protocol_extensions(
         store: Durable task store; one instance per server, shared with the
             job manager where the server has one.
         task_tools: Tools that run as durable tasks for declaring clients.
+        task_events: The bus *store* publishes task changes on (injected into
+            the store by the caller); listen streams subscribe to it.
         poll_interval_ms: ``pollIntervalMs`` advertised on task handles.
 
     Returns:
-        The extensions plus the resource handlers to pass to ``Server(...)``.
+        The extensions plus the resource and listen handlers to pass to
+        ``Server(...)``.
     """
     catalog = load_catalog(module)
     list_resources, read_resource = resource_handlers(catalog)
+    tasks_ext = TasksExtension(
+        store, task_tools=task_tools, poll_interval_ms=poll_interval_ms, module=module
+    )
     return ProtocolExtensions(
         catalog=catalog,
         skills_ext=SkillsExtension(catalog),
-        tasks_ext=TasksExtension(store, task_tools=task_tools, poll_interval_ms=poll_interval_ms),
+        tasks_ext=tasks_ext,
         on_list_resources=list_resources,
         on_read_resource=read_resource,
+        on_subscriptions_listen=TasksListenHandler(tasks_ext, task_events),
     )
 
 

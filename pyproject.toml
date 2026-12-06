@@ -66,6 +66,12 @@ notebooks = [
 runtime = [
     "ninja-mcp[coder,researcher,secretary]",
 ]
+# Optional OpenTelemetry trace export (see docs/MCP_PROTOCOL_2026.md, "Observability").
+# opentelemetry-api already comes with `mcp`; these add the SDK and OTLP exporters.
+otel = [
+    "opentelemetry-sdk>=1.45.0,<2",
+    "opentelemetry-exporter-otlp>=1.45.0,<2",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",

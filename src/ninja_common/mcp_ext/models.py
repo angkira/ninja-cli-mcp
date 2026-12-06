@@ -12,9 +12,10 @@ Request/result models subclass :class:`mcp_types.RequestParams` /
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Final, Literal
 
-from mcp_types import RequestParams, Result
+from mcp_types import Notification, NotificationParams, RequestParams, Result
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 
@@ -130,11 +131,55 @@ class StoredResult(Result):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="allow")
 
 
+#: Notification method a server pushes task state on (ext-tasks 2026-07-28,
+#: "Task Status Notifications").
+TASK_STATUS_NOTIFICATION_METHOD: Final = "notifications/tasks"
+
+
+class TaskStatusNotificationParams(NotificationParams, TaskFields):
+    """``notifications/tasks`` parameters: one complete ``DetailedTask``.
+
+    Identical to what ``tasks/get`` returns for the task at that moment, minus
+    the ``resultType`` discriminator (a notification is not a result). The
+    subscription id rides ``_meta``.
+    """
+
+    result: dict[str, Any] | None = None
+    """Completed task payload, present when ``status == "completed"``."""
+
+    error: dict[str, Any] | None = None
+    """JSON-RPC error object, present when ``status == "failed"``."""
+
+    input_requests: dict[str, Any] | None = None
+    """Outstanding input requests, present when ``status == "input_required"``."""
+
+
+class TaskStatusNotification(
+    Notification[TaskStatusNotificationParams, Literal["notifications/tasks"]]
+):
+    """Server push of a task's full state on a ``subscriptions/listen`` stream."""
+
+    method: Literal["notifications/tasks"] = TASK_STATUS_NOTIFICATION_METHOD
+    params: TaskStatusNotificationParams
+
+
+@dataclass(frozen=True, slots=True)
+class TaskChanged:
+    """Domain event: the durable record of ``task_id`` changed.
+
+    Carries only the id — subscribers re-read the record, so the event is a
+    level trigger and a burst of changes collapses into the latest state.
+    """
+
+    task_id: str
+
+
 __all__ = [
     "TASK_STATUS_CANCELLED",
     "TASK_STATUS_COMPLETED",
     "TASK_STATUS_FAILED",
     "TASK_STATUS_INPUT_REQUIRED",
+    "TASK_STATUS_NOTIFICATION_METHOD",
     "TASK_STATUS_WORKING",
     "TERMINAL_TASK_STATUSES",
     "CancelTaskParams",
@@ -143,8 +188,11 @@ __all__ = [
     "GetTaskResult",
     "StoredResult",
     "Task",
+    "TaskChanged",
     "TaskFields",
     "TaskStatus",
+    "TaskStatusNotification",
+    "TaskStatusNotificationParams",
     "UpdateTaskParams",
     "is_terminal",
 ]

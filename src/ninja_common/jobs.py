@@ -48,6 +48,7 @@ from ninja_common.mcp_tasks import (
     request_cancel,
     task_scope,
 )
+from ninja_common.telemetry import job_span
 
 
 if TYPE_CHECKING:
@@ -175,6 +176,7 @@ class JobManager:
         ttl_ms: int = DEFAULT_JOB_TTL_MS,
         poll_interval_ms: int = DEFAULT_POLL_INTERVAL_MS,
         cancel_wait_seconds: float = DEFAULT_CANCEL_WAIT_SECONDS,
+        module: str | None = None,
     ) -> None:
         """Create a job manager bound to *store*.
 
@@ -183,8 +185,10 @@ class JobManager:
             ttl_ms: Retention for finished jobs, in milliseconds.
             poll_interval_ms: Suggested client poll interval.
             cancel_wait_seconds: How long ``cancel`` waits for work to stop.
+            module: Server module recorded on each job's ``ninja.job`` span.
         """
         self._store = store
+        self._module = module
         self._ttl_ms = ttl_ms
         self._poll_interval_ms = poll_interval_ms
         self._cancel_wait_seconds = cancel_wait_seconds
@@ -204,6 +208,7 @@ class JobManager:
         *,
         status_message: str | None = None,
         progress_factory: ProgressCallbackFactory | None = None,
+        tool: str | None = None,
     ) -> Task:
         """Create a durable job record and start *work* in the background.
 
@@ -213,6 +218,7 @@ class JobManager:
                 job record.
             progress_factory: Optional builder invoked with the new job id to
                 produce the progress callback installed while *work* runs.
+            tool: Tool that started the job (``ninja.tool`` on its span).
 
         Returns:
             The freshly created (``working``) task record.
@@ -223,7 +229,9 @@ class JobManager:
             task = await self._store.update_task(job_id, status_message=status_message)
 
         progress = progress_factory(job_id) if progress_factory is not None else None
-        runner = asyncio.create_task(self._run(job_id, work, progress), name=f"ninja-job-{job_id}")
+        runner = asyncio.create_task(
+            self._run(job_id, work, progress, tool=tool), name=f"ninja-job-{job_id}"
+        )
         self._running[job_id] = runner
 
         def _on_done(_task: asyncio.Task[None], finished_id: str = job_id) -> None:
@@ -238,6 +246,7 @@ class JobManager:
         *,
         status_message: str | None = None,
         progress_factory: ProgressCallbackFactory | None = None,
+        tool: str | None = None,
     ) -> Result:
         """Register a durable job record and run *work* inline.
 
@@ -253,6 +262,7 @@ class JobManager:
             status_message: Optional human-readable status message.
             progress_factory: Optional builder producing the progress callback
                 installed while *work* runs.
+            tool: Tool that started the job (``ninja.tool`` on its span).
 
         Returns:
             The result payload returned by *work*.
@@ -272,23 +282,24 @@ class JobManager:
         if runner is not None:
             self._running[job_id] = runner
         try:
-            async with task_scope(job_id, progress=progress) as cancellation:
-                if self._take_pending_cancel(job_id) or cancellation.is_set():
-                    await self._set_terminal(job_id, JOB_STATUS_CANCELLED)
-                    raise TaskCancelledError(f"Job {job_id} was cancelled before it started")
+            with job_span(job_id, module=self._module, tool=tool):
+                async with task_scope(job_id, progress=progress) as cancellation:
+                    if self._take_pending_cancel(job_id) or cancellation.is_set():
+                        await self._set_terminal(job_id, JOB_STATUS_CANCELLED)
+                        raise TaskCancelledError(f"Job {job_id} was cancelled before it started")
 
-                result = await work()
+                    result = await work()
 
-                if cancellation.is_set():
-                    await self._set_terminal(job_id, JOB_STATUS_CANCELLED)
-                    raise TaskCancelledError(f"Job {job_id} was cancelled")
-                await self._store.store_result(job_id, _storable_result(result))
-                terminal_status, reason = _outcome_terminal_status(result)
-                if terminal_status == JOB_STATUS_FAILED:
-                    await self._set_terminal(job_id, JOB_STATUS_FAILED, reason)
-                else:
-                    await self._store.update_task(job_id, status=JOB_STATUS_COMPLETED)
-                return result
+                    if cancellation.is_set():
+                        await self._set_terminal(job_id, JOB_STATUS_CANCELLED)
+                        raise TaskCancelledError(f"Job {job_id} was cancelled")
+                    await self._store.store_result(job_id, _storable_result(result))
+                    terminal_status, reason = _outcome_terminal_status(result)
+                    if terminal_status == JOB_STATUS_FAILED:
+                        await self._set_terminal(job_id, JOB_STATUS_FAILED, reason)
+                    else:
+                        await self._store.update_task(job_id, status=JOB_STATUS_COMPLETED)
+                    return result
         except TaskCancelledError:
             await self._set_terminal(job_id, JOB_STATUS_CANCELLED)
             raise
@@ -385,27 +396,30 @@ class JobManager:
         job_id: str,
         work: JobWork,
         progress: ProgressCallback | None = None,
+        *,
+        tool: str | None = None,
     ) -> None:
         """Execute *work* under a task scope and record its outcome."""
         try:
-            async with task_scope(job_id, progress=progress) as cancellation:
-                if self._take_pending_cancel(job_id):
-                    cancellation.cancel()
-                if cancellation.is_set():
-                    await self._set_terminal(job_id, JOB_STATUS_CANCELLED)
-                    return
+            with job_span(job_id, module=self._module, tool=tool):
+                async with task_scope(job_id, progress=progress) as cancellation:
+                    if self._take_pending_cancel(job_id):
+                        cancellation.cancel()
+                    if cancellation.is_set():
+                        await self._set_terminal(job_id, JOB_STATUS_CANCELLED)
+                        return
 
-                result = await work()
+                    result = await work()
 
-                if cancellation.is_set():
-                    await self._set_terminal(job_id, JOB_STATUS_CANCELLED)
-                    return
-                await self._store.store_result(job_id, _storable_result(result))
-                terminal_status, reason = _outcome_terminal_status(result)
-                if terminal_status == JOB_STATUS_FAILED:
-                    await self._set_terminal(job_id, JOB_STATUS_FAILED, reason)
-                else:
-                    await self._store.update_task(job_id, status=JOB_STATUS_COMPLETED)
+                    if cancellation.is_set():
+                        await self._set_terminal(job_id, JOB_STATUS_CANCELLED)
+                        return
+                    await self._store.store_result(job_id, _storable_result(result))
+                    terminal_status, reason = _outcome_terminal_status(result)
+                    if terminal_status == JOB_STATUS_FAILED:
+                        await self._set_terminal(job_id, JOB_STATUS_FAILED, reason)
+                    else:
+                        await self._store.update_task(job_id, status=JOB_STATUS_COMPLETED)
         except TaskCancelledError:
             await self._set_terminal(job_id, JOB_STATUS_CANCELLED)
         except asyncio.CancelledError:

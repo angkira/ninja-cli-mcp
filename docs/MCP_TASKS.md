@@ -57,6 +57,7 @@ always synchronous.
 | --- | --- |
 | `tools/call` (task-enabled tool) | Start the work; a declaring client gets `resultType: "task"` + `taskId` |
 | `tasks/get` | Poll status; on `completed` carries `result`, on `failed` carries `error` |
+| `subscriptions/listen` with `notifications.taskIds` | Optional push: receive `notifications/tasks` instead of polling (see below) |
 | `tasks/update` | Answer `inputRequests`; acknowledgement only |
 | `tasks/cancel` | Cooperative cancel; **interrupts the running work** |
 
@@ -64,6 +65,59 @@ Statuses: `working` → `completed` / `failed` / `cancelled` (plus
 `input_required`, which the ninja servers do not raise today). A cancel of an
 already-terminal task returns its current state instead of failing; an unknown
 id is `-32602 INVALID_PARAMS`.
+
+## Push instead of poll: `notifications/tasks`
+
+Polling `tasks/get` is the default and stays the source of truth. A client that
+declared `io.modelcontextprotocol/tasks` can instead open a
+`subscriptions/listen` stream and have every change pushed to it. The filter
+key and notification come from the ext-tasks specification (2026-07-28,
+*Task Status Notifications*): the client lists task ids under
+`params.notifications.taskIds`, and the server sends `notifications/tasks`.
+
+```json
+{ "jsonrpc": "2.0", "id": 7, "method": "subscriptions/listen",
+  "params": { "notifications": { "taskIds": ["8c5144e5-…"] }, "_meta": { "…": "…" } } }
+```
+
+Frames on the stream (SSE on `POST /mcp`; every frame carries
+`_meta["io.modelcontextprotocol/subscriptionId"]` = the listen request id):
+
+1. `notifications/subscriptions/acknowledged` — first, with
+   `notifications.taskIds` = the ids the server will report on. Unknown or
+   expired ids are omitted; other filter kinds (`toolsListChanged`, …) are
+   omitted too, because these servers never change their lists.
+2. One `notifications/tasks` **snapshot** per acknowledged task (closes the
+   race between `tools/call` returning the handle and the stream opening).
+3. One `notifications/tasks` per change: every status transition
+   (`working` → `input_required` / `completed` / `failed` / `cancelled`) and every
+   `statusMessage` update (job heartbeats/progress).
+4. When every acknowledged task is terminal, the server ends the stream
+   gracefully with the `subscriptions/listen` response
+   (`{"resultType": "complete", "_meta": {"io.modelcontextprotocol/subscriptionId": 7}}`).
+
+`notifications/tasks` params are the full task state — exactly what `tasks/get`
+returns at that moment, without the `resultType` discriminator:
+
+```json
+{ "jsonrpc": "2.0", "method": "notifications/tasks",
+  "params": { "taskId": "8c5144e5-…", "status": "completed",
+              "createdAt": "…", "lastUpdatedAt": "…", "pollIntervalMs": 500,
+              "result": { "content": [ … ], "isError": false },
+              "_meta": { "io.modelcontextprotocol/subscriptionId": 7 } } }
+```
+
+A client that asks for `taskIds` **without** declaring the extension gets
+`-32021` (missing required client capability, HTTP 400 on `/mcp`) — never a
+silent empty stream. The ids are the durable store ids, so `coder_submit_*`
+job ids can be watched the same way.
+
+Implementation: the store (`SqliteTaskStore(events=…)`) publishes a
+`TaskChanged` event on an injected in-process bus for every committed change;
+`TasksListenHandler` (`src/ninja_common/mcp_ext/task_push.py`) re-renders the
+task through the same code as `tasks/get` and writes the frame. There is no
+replay or resumability: after a dropped stream, re-listen (you get fresh
+snapshots).
 
 ## Background without the extension: submit/poll (all hosts)
 
@@ -173,6 +227,9 @@ affects the run.
 
 - The store is local SQLite; it is not a distributed queue.
 - Live wake-ups are in-process; durability is shared through SQLite.
+- Push (`notifications/tasks`) is in-process too: a stream only sees changes
+  made by the server process that serves it. A task updated by a different
+  process sharing `NINJA_TASKS_DB` is visible through `tasks/get` only.
 - **Owner-based reconciliation limits**: liveness inspection is valid only
   within the local host's PID namespace. If `NINJA_TASKS_DB` is mounted across
   machines or container boundaries without a shared PID namespace, foreign
@@ -189,7 +246,10 @@ affects the run.
   stale-owner reconciliation.
 - `src/ninja_common/mcp_ext/tasks_client.py` — `TasksClient` (client-side
   polling).
+- `src/ninja_common/mcp_ext/task_push.py` — `InMemoryTaskEventBus`,
+  `TasksListenHandler` (`subscriptions/listen` → `notifications/tasks`).
 - `src/ninja_common/mcp_tasks.py` — cancellation scope, progress bridging,
   re-exports of the store.
 - `tests/test_mcp_protocol_extensions.py`, `tests/test_common/mcp_ext/` —
-  task lifecycle on the wire.
+  task lifecycle on the wire; `tests/test_common/mcp_ext/test_task_push.py` —
+  push over a real `/mcp` endpoint.

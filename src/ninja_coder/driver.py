@@ -28,7 +28,7 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ninja_coder.model_selector import ModelSelector
 from ninja_coder.models import (
@@ -39,7 +39,6 @@ from ninja_coder.models import (
 from ninja_coder.safety import validate_task_safety
 from ninja_coder.sessions import SessionManager
 from ninja_coder.strategies import CLIStrategyRegistry
-from ninja_coder.strategies.base import ParsedResult
 from ninja_coder.worktree import WorktreeGitError, WorktreeInfo, WorktreeManager
 from ninja_common.defaults import (
     DEFAULT_ABSOLUTE_TIMEOUT_PARALLEL_SEC,
@@ -70,6 +69,11 @@ from ninja_common.operator_models import (
     resolve_pi_thinking,
 )
 from ninja_common.path_utils import ensure_internal_dirs, get_cache_dir, safe_join
+from ninja_common.telemetry import with_trace_context
+
+
+if TYPE_CHECKING:
+    from ninja_coder.strategies.base import ParsedResult
 
 
 logger = get_logger(__name__)
@@ -216,7 +220,9 @@ def _get_inactivity_timeout(task_type: str, model: str = "") -> float:
     if type_override is not None:
         return float(type_override)
 
-    type_default = _INACTIVITY_TIMEOUT_DEFAULTS.get(base_type, _INACTIVITY_TIMEOUT_DEFAULTS["quick"])
+    type_default = _INACTIVITY_TIMEOUT_DEFAULTS.get(
+        base_type, _INACTIVITY_TIMEOUT_DEFAULTS["quick"]
+    )
     agent_models = os.environ.get("NINJA_INACTIVITY_TIMEOUT_AGENT_MODELS", "180")
     try:
         agent_timeout = float(agent_models)
@@ -1353,7 +1359,7 @@ class NinjaDriver:
                 cli_result.command,
                 check=False,
                 cwd=str(cli_result.working_dir),
-                env=cli_result.env,
+                env=with_trace_context(cli_result.env),
                 stdin=subprocess.DEVNULL,  # Prevent stdin blocking
                 capture_output=True,
                 text=True,
@@ -1488,8 +1494,6 @@ class NinjaDriver:
                     cpu_active = False
                     if PSUTIL_AVAILABLE and process.pid:
                         try:
-                            import psutil as _psutil
-
                             stuck_children: list[Any]
                             active_children: list[Any]
                             parent_cpu, stuck_children, active_children = await asyncio.to_thread(
@@ -2098,7 +2102,7 @@ class NinjaDriver:
             process = await asyncio.create_subprocess_exec(
                 *cli_result.command,
                 cwd=str(cli_result.working_dir),
-                env=cli_result.env,
+                env=with_trace_context(cli_result.env),
                 stdin=asyncio.subprocess.DEVNULL,  # Prevent stdin blocking
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -2607,7 +2611,7 @@ class NinjaDriver:
             process = await asyncio.create_subprocess_exec(
                 *cli_result.command,
                 cwd=str(cli_result.working_dir),
-                env=cli_result.env,
+                env=with_trace_context(cli_result.env),
                 stdin=asyncio.subprocess.DEVNULL,  # Prevent stdin blocking
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
