@@ -171,3 +171,4 @@ $GEMINI_MCP_CONFIG
 
 # Session reports (do not commit)
 .session/
+packaging/debian/*.deb
