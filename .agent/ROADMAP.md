@@ -357,6 +357,23 @@ Create detailed implementation plan with:
 
 ## Backlog
 
+### [Chore] Refresh `uv.lock` for the `otel` extra
+`pyproject.toml` gained `otel = [opentelemetry-sdk, opentelemetry-exporter-otlp]`
+(branch `feat/task-push-otel`); the lock was left untouched because `uv lock` also
+bumps `opentelemetry-api` and reformats markers. CI (`uv sync --all-extras`, unlocked)
+resolves it fine; `uv sync --locked` would not.
+
+### [Bug] Stale test: `test_inactivity_timeout_defaults`
+`tests/test_timeout_defaults.py` expects 180s; `main` @ `63a5924` changed the
+sequential/parallel inactivity defaults to 900s/600s. Decide the intended value and
+update the test (or the default).
+
+### [Feature] Cross-process task push
+`notifications/tasks` is in-process only: a task updated by another process sharing
+`NINJA_TASKS_DB` is visible via `tasks/get` but never pushed. A `TaskEventBus` over a
+shared channel (SQLite update hook polling, Redis, …) would close the gap.
+
+
 ### [Bug] `daemon restart` is a silent no-op under systemd
 **Priority:** HIGH
 **Status:** FIXED (2.0.1) — commit `12c2e0a` (`fix(daemon): restart systemd-managed units and report stale code honestly`)

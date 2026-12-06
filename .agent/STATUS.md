@@ -4,8 +4,31 @@
 
 **Session ID:** mcp-2026-07-28
 **Started At:** 2026-11-25
-**Last Updated:** 2026-11-25
+**Last Updated:** 2026-12-06
 **Session Type:** Feature/Major release - MCP SDK 2.3.0 port + protocol 2026-07-28 (Skills, Tasks, Elicitation, File Uploads)
+
+## Latest Session (2026-12-06): task-push-otel — task status push + OpenTelemetry
+
+**Branch:** `feat/task-push-otel` (based on `main` @ `213c5b8`). **Status:** done, not merged.
+
+- **Task push** (ext-tasks 2026-07-28 "Task Status Notifications"): `subscriptions/listen`
+  with `notifications.taskIds` → `notifications/tasks` (full `DetailedTask`). Seam:
+  `SqliteTaskStore(events=TaskEventSink)` publishes `TaskChanged`;
+  `mcp_ext/task_push.py` (`InMemoryTaskEventBus`, `TasksListenHandler`) renders via
+  `TasksExtension.render_task` (same code as `tasks/get`). Wired into all four servers
+  through `build_protocol_extensions(..., task_events=)` → `on_subscriptions_listen`.
+- **Telemetry**: `ninja_common/telemetry.py` (`configure_telemetry`, `job_span`,
+  `with_trace_context`); optional extra `otel`. `ninja.job` wraps
+  `TasksExtension._execute` and `JobManager`; CLI/shell children get `TRACEPARENT`.
+- **Decisions:** `MethodBinding` refuses spec methods, so the listen handler is passed
+  to `Server(...)` like the resource handlers. Only `taskIds` is acknowledged (lists are
+  static); side effect: at 2026-07-28 the SDK now advertises `tools.listChanged` /
+  `resources.subscribe` = true because `subscriptions/listen` is served. The stream
+  closes gracefully once every acknowledged task is terminal; snapshots are sent first.
+- **Not done:** `uv.lock` not regenerated for the `otel` extra (ORIENTATION: never
+  `uv lock`; a lock run also bumps `opentelemetry-api` 1.45.2→1.46.1).
+- **Pre-existing on main:** `tests/test_timeout_defaults.py::test_inactivity_timeout_defaults`
+  fails (expects 180s; `63a5924` changed defaults to 900s).
 
 ## Latest Session (2026-11-25): mcp-2026-07-28 — MCP SDK 2.3.0 port + Skills/Tasks/Elicitation/File-Uploads
 
