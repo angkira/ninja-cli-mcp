@@ -1,7 +1,6 @@
 """Daemon management for Ninja MCP modules."""
 
 import argparse
-import asyncio
 import json
 import os
 import signal
@@ -11,16 +10,13 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
-
-import anyio
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
-from mcp.client.streamable_http import streamable_http_client
-from mcp.server.stdio import stdio_server
-from mcp.shared.message import SessionMessage
 
 from ninja_common.defaults import AVAILABLE_MODULES, DEFAULT_ENABLED_MODULES, DEFAULT_PORTS
 from ninja_common.logging_utils import get_logger
+from ninja_common.stdio_bridge import (
+    DAEMON_MCP_PATH,
+    run_stdio_bridge,
+)
 
 
 logger = get_logger(__name__)
@@ -43,91 +39,6 @@ SYSTEMD_POLL_INTERVAL_S = 0.25
 
 #: Per-invocation subprocess timeout for `systemctl`.
 SYSTEMCTL_TIMEOUT_S = 10.0
-
-
-#: Default TCP ports for URLs that omit one.
-HTTP_DEFAULT_PORT = 80
-HTTPS_DEFAULT_PORT = 443
-
-#: Streamable HTTP path of every module daemon.
-DAEMON_MCP_PATH = "/mcp"
-
-#: How long the bridge waits for the daemon's TCP port to accept a connection.
-BRIDGE_CONNECT_TIMEOUT_S = 5.0
-
-
-class BridgeConnectionError(RuntimeError):
-    """Raised when the daemon behind a bridge cannot be reached."""
-
-
-async def _ensure_daemon_reachable(url: str) -> None:
-    """Fail fast when nothing accepts TCP connections at ``url``.
-
-    Args:
-        url: Streamable HTTP endpoint of the daemon.
-
-    Raises:
-        BridgeConnectionError: The URL has no host/port, or the connection is
-            refused or times out.
-    """
-    parsed = urlparse(url)
-    if parsed.hostname is None:
-        raise BridgeConnectionError(f"Invalid daemon URL: {url}")
-    default_port = HTTPS_DEFAULT_PORT if parsed.scheme == "https" else HTTP_DEFAULT_PORT
-    port = parsed.port or default_port
-    try:
-        with anyio.fail_after(BRIDGE_CONNECT_TIMEOUT_S):
-            stream = await anyio.connect_tcp(parsed.hostname, port)
-    except (OSError, TimeoutError) as e:
-        raise BridgeConnectionError(f"Cannot reach daemon at {url}: {e}") from e
-    await stream.aclose()
-
-
-async def stdio_to_streamable_http_bridge(
-    url: str,
-    *,
-    stdin: anyio.AsyncFile[str] | None = None,
-    stdout: anyio.AsyncFile[str] | None = None,
-) -> None:
-    """Bridge an MCP client on stdio to a daemon's Streamable HTTP endpoint.
-
-    The bridge is transparent: every JSON-RPC message (requests, responses,
-    notifications such as progress) is forwarded unchanged in both directions
-    using the SDK's own stdio and Streamable HTTP transports. It returns when
-    either side closes. Multiple bridges may attach to the same daemon; closing
-    one only ends its own MCP session.
-
-    Args:
-        url: Streamable HTTP endpoint (e.g. ``http://127.0.0.1:8100/mcp``).
-        stdin: Optional stdin substitute (defaults to the process stdin).
-        stdout: Optional stdout substitute (defaults to the process stdout).
-
-    Raises:
-        BridgeConnectionError: The daemon is unreachable.
-    """
-    await _ensure_daemon_reachable(url)
-
-    async with (
-        stdio_server(stdin=stdin, stdout=stdout) as (stdio_read, stdio_write),
-        streamable_http_client(url) as (http_read, http_write),
-        anyio.create_task_group() as tg,
-    ):
-
-        async def pump(
-            source: MemoryObjectReceiveStream[SessionMessage | Exception],
-            sink: MemoryObjectSendStream[SessionMessage],
-            label: str,
-        ) -> None:
-            async with source, sink:
-                async for item in source:
-                    if isinstance(item, Exception):
-                        logger.error(f"Bridge {label} transport error: {item}")
-                        continue
-                    await sink.send(item)
-            tg.cancel_scope.cancel()
-
-        tg.start_soon(pump, stdio_read, http_write, "stdio->daemon")
-        tg.start_soon(pump, http_read, stdio_write, "daemon->stdio")
 
 
 class DaemonManager:
@@ -1377,11 +1288,7 @@ def main() -> int:
         url = f"http://127.0.0.1:{port}{DAEMON_MCP_PATH}"
 
         try:
-            asyncio.run(stdio_to_streamable_http_bridge(url))
-            return 0
-        except BridgeConnectionError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            return 1
+            run_stdio_bridge(url)
         except Exception as e:
             print(f"Error connecting to daemon: {e}", file=sys.stderr)
             return 1
