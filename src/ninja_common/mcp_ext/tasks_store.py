@@ -33,6 +33,7 @@ from ninja_common.mcp_ext.models import (
     TASK_STATUS_WORKING,
     StoredResult,
     Task,
+    TaskChanged,
     TaskStatus,
     is_terminal,
 )
@@ -142,6 +143,19 @@ def _expiry_iso(ttl_ms: int | None) -> str | None:
     return (datetime.now(UTC) + timedelta(milliseconds=ttl_ms)).isoformat()
 
 
+class TaskEventSink(Protocol):
+    """Outbound port: where a store announces that a task record changed.
+
+    The store only *announces*; fan-out to subscribers (e.g. open
+    ``subscriptions/listen`` streams) is the sink's job. Injected into the
+    store so the store never knows about transports or the MCP session.
+    """
+
+    async def publish(self, event: TaskChanged) -> None:
+        """Deliver *event* to every interested subscriber."""
+        ...
+
+
 class TaskStore(Protocol):
     """Structural contract for durable task stores.
 
@@ -208,11 +222,25 @@ class SqliteTaskStore:
     overridable with ``NINJA_TASKS_DB``). Structured fields are JSON-encoded;
     WAL mode plus a threading lock make access safe from the event loop and
     worker threads. A ``:memory:`` path is supported for tests.
+
+    Args:
+        db_path: SQLite path; defaults to ``NINJA_TASKS_DB`` / ``~/.ninja/tasks.db``.
+        page_size: Page size of :meth:`list_tasks`.
+        events: Optional sink told about every committed change to a task's
+            status or status message (in-process push; polling through
+            :meth:`get_task` stays the source of truth).
     """
 
-    def __init__(self, db_path: str | Path | None = None, *, page_size: int = 10) -> None:
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        *,
+        page_size: int = 10,
+        events: TaskEventSink | None = None,
+    ) -> None:
         self._db_path = _resolve_db_path(db_path)
         self._page_size = page_size
+        self._events = events
         self._lock = threading.Lock()
         self._update_events: dict[str, anyio.Event] = {}
         if self._db_path != ":memory:" and not self._db_path.startswith("file::memory:"):
@@ -455,6 +483,8 @@ class SqliteTaskStore:
             )
         if status_changed:
             await self.notify_update(task_id)
+        if self._events is not None:
+            await self._events.publish(TaskChanged(task_id=task_id))
         return updated
 
     async def store_result(self, task_id: str, result: Result) -> None:
@@ -603,6 +633,7 @@ class SqliteTaskStore:
 __all__ = [
     "DEFAULT_TASKS_DB",
     "SqliteTaskStore",
+    "TaskEventSink",
     "TaskStore",
     "get_current_process_identity",
     "get_process_start_time",

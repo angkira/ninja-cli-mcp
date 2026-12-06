@@ -70,6 +70,7 @@ from ninja_common.operator_models import (
     resolve_pi_thinking,
 )
 from ninja_common.path_utils import ensure_internal_dirs, get_cache_dir, safe_join
+from ninja_common.telemetry import with_trace_context
 
 
 logger = get_logger(__name__)
@@ -1353,7 +1354,7 @@ class NinjaDriver:
                 cli_result.command,
                 check=False,
                 cwd=str(cli_result.working_dir),
-                env=cli_result.env,
+                env=with_trace_context(cli_result.env),
                 stdin=subprocess.DEVNULL,  # Prevent stdin blocking
                 capture_output=True,
                 text=True,
@@ -2098,7 +2099,7 @@ class NinjaDriver:
             process = await asyncio.create_subprocess_exec(
                 *cli_result.command,
                 cwd=str(cli_result.working_dir),
-                env=cli_result.env,
+                env=with_trace_context(cli_result.env),
                 stdin=asyncio.subprocess.DEVNULL,  # Prevent stdin blocking
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -2607,7 +2608,7 @@ class NinjaDriver:
             process = await asyncio.create_subprocess_exec(
                 *cli_result.command,
                 cwd=str(cli_result.working_dir),
-                env=cli_result.env,
+                env=with_trace_context(cli_result.env),
                 stdin=asyncio.subprocess.DEVNULL,  # Prevent stdin blocking
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

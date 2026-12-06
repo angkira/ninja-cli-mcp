@@ -10,14 +10,18 @@ these methods all answer `-32601 METHOD_NOT_FOUND`:
 
 ```json
 {
-  "resources": { "subscribe": false, "listChanged": false },
-  "tools": { "listChanged": false },
+  "resources": { "subscribe": true, "listChanged": true },
+  "tools": { "listChanged": true },
   "extensions": {
     "io.modelcontextprotocol/skills": {},
     "io.modelcontextprotocol/tasks": {}
   }
 }
 ```
+
+(`subscribe`/`listChanged` are derived by the SDK from `subscriptions/listen`
+being served for task push; the lists never change — see
+[MCP_PROTOCOL_2026.md](MCP_PROTOCOL_2026.md#1-connecting).)
 
 > This document previously described `prompt_registry`, `prompt_suggest` and
 > `prompt_chain` tools. Those tools never existed in the published servers and

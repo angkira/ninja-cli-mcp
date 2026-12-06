@@ -7,7 +7,7 @@ described tools (`resource_codebase`, …) that were never implemented.
 
 | Implemented | Not implemented |
 | --- | --- |
-| `resources/list` | `resources/subscribe` / `unsubscribe` (`subscribe: false`) |
+| `resources/list` | `resources/subscribe` / `unsubscribe` (legacy `subscribe: false`; at `2026-07-28` `subscriptions/listen` exists for task push only and never acknowledges `resourceSubscriptions`) |
 | `resources/read` (text and binary) | resource templates (`resources/templates/list`) |
 | `resources/directory/read` (SKILLS extension, opt-in, off today) | `listChanged` notifications |
 | `skill://` URIs for every skill file | mutable resources / change events |

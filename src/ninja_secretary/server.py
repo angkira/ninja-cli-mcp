@@ -38,6 +38,7 @@ from ninja_common.mcp_ext.files import (
     x_mcp_file_schema,
 )
 from ninja_common.mcp_ext.files import is_enabled as files_enabled
+from ninja_common.mcp_ext.task_push import InMemoryTaskEventBus
 from ninja_common.mcp_ext.wiring import build_protocol_extensions
 from ninja_common.mcp_meta import (
     ServerMeta,
@@ -50,6 +51,7 @@ from ninja_common.mcp_meta import (
     tool_call_result,
 )
 from ninja_common.mcp_tasks import SqliteTaskStore
+from ninja_common.telemetry import configure_telemetry
 from ninja_secretary.models import (
     AnalyseFileRequest,
     AnalyseFileResult,
@@ -365,11 +367,14 @@ def create_server() -> Server:
     executor = SecretaryToolExecutor()
 
     # Durable task store for the Tasks extension; one instance per server.
-    store = SqliteTaskStore()
+    # Task changes are published on this bus; `subscriptions/listen` streams
+    # subscribe to it to push `notifications/tasks` (polling stays authoritative).
+    task_events = InMemoryTaskEventBus()
+    store = SqliteTaskStore(events=task_events)
     # Skills advertise ``skills/*`` and serve skill files through Resources;
     # Tasks turns the long-running tools into durable task handles for clients
     # that declared it. Both are 2026-07-28 only.
-    extensions = build_protocol_extensions("secretary", store, TASK_TOOLS)
+    extensions = build_protocol_extensions("secretary", store, TASK_TOOLS, task_events=task_events)
 
     # Files is experimental and opt-in. With the flag off, both the tool list
     # and ``capabilities.extensions`` stay exactly what they were before.
@@ -513,6 +518,7 @@ update_documentation: write docs (the only writing tool). session_report: tracke
         on_call_tool=call_tool_with_tasks,
         on_list_resources=extensions.on_list_resources,
         on_read_resource=extensions.on_read_resource,
+        on_subscriptions_listen=extensions.on_subscriptions_listen,
     )
     apply_extensions(server, extension_list)
     return server
@@ -571,6 +577,9 @@ def run() -> None:
     )
 
     args = parser.parse_args()
+
+    # Trace export is opt-in (OTEL_* env + the `otel` extra); a no-op otherwise.
+    configure_telemetry("ninja-secretary")
 
     if args.http:
         asyncio.run(main_http(args.host, args.port))

@@ -70,6 +70,7 @@ from ninja_coder.tools import get_executor
 from ninja_common.jobs import JOB_STATUS_CANCELLED, JOB_STATUS_WORKING, JobManager
 from ninja_common.logging_utils import get_logger, setup_logging
 from ninja_common.mcp_ext.apply import apply_extensions
+from ninja_common.mcp_ext.task_push import InMemoryTaskEventBus
 from ninja_common.mcp_ext.wiring import build_protocol_extensions
 from ninja_common.mcp_meta import (
     ServerMeta,
@@ -90,6 +91,7 @@ from ninja_common.mcp_tasks import (
     task_scope,
 )
 from ninja_common.security import RequestDeduplicator
+from ninja_common.telemetry import configure_telemetry
 
 
 if TYPE_CHECKING:
@@ -1093,7 +1095,10 @@ def create_server() -> Server:
     # survive across calls and processes. The standard MCP Tasks extension
     # reuses this same store, so its task handles are durable over the same
     # rows the job API reads.
-    store = SqliteTaskStore()
+    # Task changes are published on this bus; `subscriptions/listen` streams
+    # subscribe to it to push `notifications/tasks` (polling stays authoritative).
+    task_events = InMemoryTaskEventBus()
+    store = SqliteTaskStore(events=task_events)
     # A previous daemon run cannot be resumed: any row still 'working' owned by
     # a demonstrably dead process is reconciled to 'failed' so it is observable
     # and cancellable. Tasks owned by live coexisting stdio/daemon processes
@@ -1101,12 +1106,12 @@ def create_server() -> Server:
     swept = store.sweep_stale_working("lost: daemon restart before completion")
     if swept:
         logger.info("Reconciled %d stale working jobs from dead owners", swept)
-    jobs = JobManager(store)
+    jobs = JobManager(store, module="coder")
 
     # Skills advertise ``skills/*`` and serve skill files through Resources;
     # Tasks turns the four long-running tools into durable task handles for
     # clients that declared it. Both are 2026-07-28 only.
-    extensions = build_protocol_extensions("coder", store, TASK_TOOLS)
+    extensions = build_protocol_extensions("coder", store, TASK_TOOLS, task_events=task_events)
 
     # Use the process-global deduplicator for request deduplication
     deduplicator = _get_deduplicator()
@@ -1152,6 +1157,7 @@ def create_server() -> Server:
                         _simple_work,
                         status_message="coder_simple_task",
                         progress_factory=_make_job_progress_factory(store, "coder_simple_task"),
+                        tool=name,
                     )
                     return _job_handle_payload(task, jobs.poll_interval_ms)
 
@@ -1179,6 +1185,7 @@ def create_server() -> Server:
                         progress_factory=_make_job_progress_factory(
                             store, "coder_execute_plan_sequential"
                         ),
+                        tool=name,
                     )
                     return _job_handle_payload(task, jobs.poll_interval_ms)
 
@@ -1206,6 +1213,7 @@ def create_server() -> Server:
                         progress_factory=_make_job_progress_factory(
                             store, "coder_execute_plan_parallel"
                         ),
+                        tool=name,
                     )
                     return _job_handle_payload(task, jobs.poll_interval_ms)
 
@@ -1392,6 +1400,7 @@ def create_server() -> Server:
                     _tracked_work,
                     status_message=name,
                     progress_factory=_make_job_progress_factory(store, name),
+                    tool=name,
                 )
                 return captured[0] if captured else None
 
@@ -1533,6 +1542,7 @@ LONG TASKS: sync tools block the MCP connection for the whole run (often 3-15 mi
         on_call_tool=call_tool_with_tasks,
         on_list_resources=extensions.on_list_resources,
         on_read_resource=extensions.on_read_resource,
+        on_subscriptions_listen=extensions.on_subscriptions_listen,
     )
     apply_extensions(server, [extensions.skills_ext, extensions.tasks_ext])
     # `coder_branch_discard` confirms deletion of unmerged work with a
@@ -1619,6 +1629,9 @@ def run() -> None:
         ConfigManager().export_env()
     except Exception:
         pass  # Config file may not exist, continue with env vars
+
+    # Trace export is opt-in (OTEL_* env + the `otel` extra); a no-op otherwise.
+    configure_telemetry("ninja-coder")
 
     try:
         if args.http:

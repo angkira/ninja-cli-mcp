@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from ninja_common.mcp_tasks import get_task_cancellation
+from ninja_common.telemetry import with_trace_context
 
 
 if TYPE_CHECKING:
@@ -124,7 +125,8 @@ def _spawn_kwargs(
     """Build the common ``create_subprocess_*`` keyword arguments."""
     kwargs: dict[str, Any] = {
         "cwd": str(cwd) if cwd is not None else None,
-        "env": dict(env) if env is not None else None,
+        # The child joins the current trace via TRACEPARENT/TRACESTATE.
+        "env": with_trace_context(env),
         "stdin": stdin,
         # Own process group: cancellation can kill the whole tree, and a
         # terminal Ctrl-C aimed at the server never reaches the child.

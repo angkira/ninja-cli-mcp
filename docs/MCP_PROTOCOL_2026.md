@@ -37,18 +37,25 @@ ninja-coder --http --port 8100
 ```
 
 A `2026-07-28` client sees the extension blocks in the server capabilities; a
-legacy client sees the plain surface only:
+legacy client sees the plain surface only (`subscribe`/`listChanged` all
+`false`, no `extensions`):
 
 ```json
 {
-  "resources": { "subscribe": false, "listChanged": false },
-  "tools": { "listChanged": false },
+  "resources": { "subscribe": true, "listChanged": true },
+  "tools": { "listChanged": true },
   "extensions": {
     "io.modelcontextprotocol/skills": {},
     "io.modelcontextprotocol/tasks": {}
   }
 }
 ```
+
+At `2026-07-28` the SDK derives `listChanged` / `subscribe` from whether
+`subscriptions/listen` is served, and every server serves it for task push
+(§4.3). The tool, prompt and resource lists are static, so those filter kinds
+are **omitted from the acknowledgement** of a listen stream (the spec's rule
+for unsupported types); only `taskIds` is honoured.
 
 ## 2. Capability matrix
 
@@ -342,7 +349,41 @@ declares the extension but leaves the raw envelope in your hands.
 > the resolver yourself before the first task-returning call.
 
 
-### 4.3 Durable state
+### 4.3 Push: `subscriptions/listen` + `notifications/tasks`
+
+Defined by the ext-tasks specification (2026-07-28, *Task Status
+Notifications*); no extra capability setting exists for it — advertising
+`io.modelcontextprotocol/tasks` in `server/discover` plus serving
+`subscriptions/listen` is the whole contract.
+
+| Piece | Wire value |
+| --- | --- |
+| Filter key (request and acknowledgement) | `params.notifications.taskIds: string[]` |
+| Notification method | `notifications/tasks` |
+| Notification params | full `DetailedTask` = the `tasks/get` result minus `resultType`, plus `_meta.io.modelcontextprotocol/subscriptionId` |
+| Non-declaring client asks for `taskIds` | `-32021`, `data.requiredCapabilities.extensions["io.modelcontextprotocol/tasks"]` |
+
+Raw HTTP (Streamable HTTP, `POST /mcp`, response is `text/event-stream`):
+
+```bash
+curl -N http://127.0.0.1:8103/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: subscriptions/listen' \
+  -d '{"jsonrpc":"2.0","id":7,"method":"subscriptions/listen","params":{
+        "notifications":{"taskIds":["<taskId>"]},
+        "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                 "io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}}}}'
+```
+
+Stream order: acknowledgement (honoured `taskIds`; unknown ids omitted) → one
+snapshot per task → one frame per status or `statusMessage` change → the
+`subscriptions/listen` response once every acknowledged task is terminal.
+SSE comment lines are keepalives. There is no resumability: re-listen after a
+drop. Details and the store→bus seam: [MCP_TASKS.md](MCP_TASKS.md#push-instead-of-poll-notificationstasks).
+
+### 4.4 Durable state
 
 Task rows live in SQLite (`NINJA_TASKS_DB`, default `~/.ninja/tasks.db`, WAL +
 busy timeout + lazy TTL expiry) and are shared with the `coder_submit_*` job
@@ -350,7 +391,7 @@ API. On startup, rows still `working` whose owner process is demonstrably dead
 are reconciled to `failed`; live sibling processes and rows with unknown
 ownership are never touched.
 
-### 4.4 Background work without the extension
+### 4.5 Background work without the extension
 
 Hosts that do not declare the Tasks extension still get background execution
 through ordinary tools: `coder_submit_simple|sequential|parallel` →
@@ -549,13 +590,70 @@ Removed or deprecated by the protocol, and therefore absent from every server
 | `logging/setLevel` | not implemented, `-32601` (logs go to stderr / the log files) |
 | `roots` | not used; tool arguments carry `repo_root` explicitly |
 | `sampling` | not used; servers call their own models |
-| `resources/subscribe` | advertised as `false`; resources are static skill files |
+| `resources/subscribe` | removed at `2026-07-28` (replaced by `subscriptions/listen`); `false` for legacy clients; resource/tool list changes are never published (static skill files), so those listen filter kinds are not acknowledged |
 | server-initiated requests at `2026-07-28` | not used; replaced by MRTR (§5) |
 | `tasks/result`, `tasks/list` | removed from the 1.x API; use `tasks/get` (§4) |
 | `prompts` | not implemented at all |
 | resource templates | not implemented; skill URIs are concrete |
 
-## 8. Verifying a change to this document
+## 8. Observability
+
+### 8.1 Traces (OpenTelemetry, opt-in)
+
+The SDK wraps every inbound request in a span and honours a W3C `traceparent`
+the client sends in `_meta`; ninja adds a `ninja.job` span around every
+durable job/task run and propagates the trace into the CLI subprocesses it
+spawns. Nothing is exported unless you ask for it:
+
+| Env var | Effect |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Enables export to that collector |
+| `OTEL_TRACES_EXPORTER` | Comma list of `otlp` (default when only an endpoint is set) and `console` (written to **stderr**, never stdout); `none` disables export even with an endpoint; other values are ignored |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` / `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `grpc` selects the gRPC exporter; anything else uses HTTP/protobuf |
+| other `OTEL_EXPORTER_OTLP_*` (headers, timeout, …) | Read by the exporter itself |
+
+Export also needs the optional extra — without it the servers start normally
+and log once at debug level:
+
+```bash
+pip install 'ninja-mcp[otel]'      # opentelemetry-sdk + opentelemetry-exporter-otlp
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 ninja-coder --http --port 8100
+```
+
+`service.name` is `ninja-coder`, `ninja-researcher`, `ninja-secretary` or
+`ninja-agent` (`ninja_common.telemetry.configure_telemetry`, called from each
+server's `run()` for both stdio and `--http`). Spans go through a
+`BatchSpanProcessor`.
+
+What is traced:
+
+| Span | Where | Attributes |
+| --- | --- | --- |
+| `tools/call <tool>`, `tasks/get`, … (SDK) | every inbound request | `mcp.method.name`, `gen_ai.tool.name`, `jsonrpc.request.id`, … |
+| `ninja.job` | `TasksExtension._execute` (MCP tasks, all servers) and `JobManager` (coder `coder_submit_*` jobs and the tracked synchronous coder tools) | `ninja.job.id` (task/job id), `ninja.module`, `ninja.tool` |
+
+A `ninja.job` span is the child of the `tools/call` span that started it, so a
+background task stays in the caller's trace after the handle was returned.
+Synchronous runs without a durable id (e.g. `agent_exec_pipeline` on a client
+that did not declare Tasks) are covered by the SDK's `tools/call` span.
+
+Subprocesses: the coder CLI (`driver.py`) and the agent's shell steps
+(`run_cancellable`) receive `TRACEPARENT` / `TRACESTATE` (W3C env-carrier
+convention) from the current span, so a CLI that understands them joins the
+trace. The long-lived `opencode serve` pool process is shared across jobs and
+does not get a per-job trace context.
+
+### 8.2 Watching a task
+
+| Need | Use |
+| --- | --- |
+| Current state, any client | `tasks/get` (Tasks extension) or `coder_job_status` / `coder_job_result` (submit/poll) — the store is the source of truth |
+| Push instead of poll | `subscriptions/listen` with `notifications.taskIds` → `notifications/tasks` (§4.3); job ids from `coder_submit_*` work too |
+| Liveness of a long sync call | pass a `progressToken`; `notifications/progress` about every 10 s |
+| Why it is slow / what it ran | the `ninja.job` span and its children in your trace backend |
+| Raw output | daemon logs `~/.cache/ninja-mcp/logs/<module>.log`; per-task logs `~/.cache/ninja-mcp/<repo-hash>/logs/`; `coder_query_logs` |
+
+## 9. Verifying a change to this document
 
 ```bash
 # Every tool named here exists in some server
@@ -565,5 +663,5 @@ grep -rn 'name="coder_branch_discard"' src/
 uv run python -c "import ninja_coder.server, ninja_researcher.server, ninja_secretary.server, ninja_agent.server"
 
 # The wire shapes above
-uv run pytest tests/test_mcp_protocol_extensions.py tests/test_mcp_elicitation.py tests/test_common/mcp_ext/ -q --no-cov
+uv run pytest tests/test_mcp_protocol_extensions.py tests/test_mcp_elicitation.py tests/test_common/mcp_ext/ tests/test_common/test_telemetry.py -q --no-cov
 ```
