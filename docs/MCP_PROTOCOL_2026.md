@@ -381,8 +381,9 @@ Stream order: acknowledgement (honoured `taskIds`; unknown ids omitted) → one
 snapshot per task → one frame per status or `statusMessage` change (store
 events, plus a re-read of pending tasks every 5 s without one) → the
 `subscriptions/listen` response once every acknowledged task is terminal or
-gone. A stream watching no task stays open until the client cancels it; a
-backlog overflow ends it with `-32603`. SSE comment lines are keepalives. There is no resumability: re-listen after a
+gone. A stream watching no task stays open until the client cancels it, under
+its own cap of 32 (beyond it: `-32603`), so it never takes a task-stream slot;
+a backlog overflow ends a stream with `-32603`. SSE comment lines are keepalives. There is no resumability: re-listen after a
 drop. Details and the store→bus seam: [MCP_TASKS.md](MCP_TASKS.md#push-instead-of-poll-notificationstasks).
 
 ### 4.4 Durable state

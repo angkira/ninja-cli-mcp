@@ -82,6 +82,11 @@ DEFAULT_MAX_BUFFERED_EVENTS: Final = 1024
 #: Default cap on concurrently open listen streams per handler.
 DEFAULT_MAX_SUBSCRIPTIONS: Final = 1024
 
+#: Default cap on concurrently open listen streams that watch no task. They are
+#: held open until the client cancels, so they get their own small cap and can
+#: never starve the task streams' slots.
+DEFAULT_MAX_IDLE_SUBSCRIPTIONS: Final = 32
+
 #: Seconds a stream waits for a store event before re-reading its pending tasks.
 #: Catches changes that publish nothing: lazy TTL expiry, writes by another
 #: process sharing ``NINJA_TASKS_DB``, or a custom store without an event sink.
@@ -206,7 +211,10 @@ class TasksListenHandler:
     A stream that watches **no** task (no ``taskIds``, or only unknown ids)
     stays open after the acknowledgement until the client cancels it, as the
     core spec describes — closing at once would make a generic client that
-    re-listens on close spin. A client disconnect cancels the handler (abrupt
+    re-listens on close spin. Such idle streams do not count against
+    ``max_subscriptions``; they have their own cap, ``max_idle_subscriptions``,
+    beyond which the request is refused with ``-32603`` before the
+    acknowledgement. A client disconnect cancels the handler (abrupt
     close). A backlog overflow ends the stream with ``-32603`` rather than a
     successful result, so the client knows to re-listen or poll.
 
@@ -214,7 +222,9 @@ class TasksListenHandler:
         renderer: Produces the ``tasks/get`` view of a task.
         events: Bus the task store publishes :class:`TaskChanged` on.
         max_buffered_events: Per-stream backlog before a stalled stream is ended.
-        max_subscriptions: Concurrent stream cap (``-32603`` beyond it).
+        max_subscriptions: Concurrent task-watching stream cap (``-32603`` beyond it).
+        max_idle_subscriptions: Concurrent cap on streams watching no task
+            (``-32603`` beyond it).
         reconcile_interval: Seconds without an event before pending tasks are
             re-read from the store.
     """
@@ -226,6 +236,7 @@ class TasksListenHandler:
         *,
         max_buffered_events: int = DEFAULT_MAX_BUFFERED_EVENTS,
         max_subscriptions: int = DEFAULT_MAX_SUBSCRIPTIONS,
+        max_idle_subscriptions: int = DEFAULT_MAX_IDLE_SUBSCRIPTIONS,
         reconcile_interval: float = DEFAULT_RECONCILE_INTERVAL_SECONDS,
     ) -> None:
         if reconcile_interval <= 0:
@@ -234,20 +245,32 @@ class TasksListenHandler:
             raise ValueError(f"max_buffered_events must be positive, got {max_buffered_events}")
         if max_subscriptions <= 0:
             raise ValueError(f"max_subscriptions must be positive, got {max_subscriptions}")
+        if max_idle_subscriptions <= 0:
+            raise ValueError(
+                f"max_idle_subscriptions must be positive, got {max_idle_subscriptions}"
+            )
         self._renderer = renderer
         self._events = events
         self._max_buffered_events = max_buffered_events
         self._max_subscriptions = max_subscriptions
+        self._max_idle_subscriptions = max_idle_subscriptions
         self._reconcile_interval = reconcile_interval
         # One entry per open stream, keyed by its buffer: an overflowing stream
         # frees its slot from ``deliver`` even if its handler is wedged in a
         # transport write (mirrors the SDK's ``ListenHandler``).
         self._streams: set[anyio.streams.memory.MemoryObjectSendStream[TaskChanged]] = set()
+        # One opaque token per open stream that watches no task.
+        self._idle_streams: set[object] = set()
 
     @property
     def open_streams(self) -> int:
-        """Number of listen streams currently holding a subscription slot."""
+        """Number of task-watching listen streams currently holding a slot."""
         return len(self._streams)
+
+    @property
+    def idle_streams(self) -> int:
+        """Number of open listen streams that watch no task."""
+        return len(self._idle_streams)
 
     async def __call__(
         self,
@@ -263,10 +286,12 @@ class TasksListenHandler:
         wanted = requested_task_ids(params.notifications)
         if wanted is not None:
             require_client_extension(ctx, TASKS_EXTENSION_ID)
+        meta: dict[str, Any] = {SUBSCRIPTION_ID_META_KEY: subscription_id}
+        if not wanted:
+            return await self._hold_idle(ctx, meta, subscription_id)
         if len(self._streams) >= self._max_subscriptions:
             raise MCPError(INTERNAL_ERROR, "Subscription limit reached")
 
-        meta: dict[str, Any] = {SUBSCRIPTION_ID_META_KEY: subscription_id}
         send, recv = anyio.create_memory_object_stream[TaskChanged](self._max_buffered_events)
         watched = frozenset(wanted or ())
 
@@ -286,19 +311,25 @@ class TasksListenHandler:
         # snapshot read and the first event read is lost.
         unsubscribe = self._events.subscribe(deliver)
         self._streams.add(send)
+
+        def release_task_slot() -> None:
+            """Free everything this stream holds as a task stream (idempotent)."""
+            unsubscribe()
+            self._streams.discard(send)
+            send.close()
+            recv.close()
+
         try:
             snapshots: dict[str, GetTaskResult] = {}
-            for task_id in wanted or ():
+            for task_id in wanted:
                 state = await self._renderer.render_task(task_id)
                 if state is not None:
                     snapshots[task_id] = state
+            if not snapshots:
+                # Only unknown ids: release the task slot and hold an idle one.
+                return await self._hold_idle(ctx, meta, subscription_id, release=release_task_slot)
 
             await self._send(ctx, self._acknowledgement(list(snapshots), meta), subscription_id)
-            if not snapshots:
-                # Nothing to report on, ever: hold the stream open (keepalives
-                # come from the transport) until the client cancels it.
-                await anyio.sleep_forever()
-
             last_sent: dict[str, tuple[str, str | None, str]] = {}
             pending: set[str] = set()
             for task_id, state in snapshots.items():
@@ -338,10 +369,41 @@ class TasksListenHandler:
                 elif event.task_id in pending:
                     await refresh(event.task_id)
         finally:
-            unsubscribe()
-            self._streams.discard(send)
-            send.close()
-            recv.close()
+            release_task_slot()
+        return SubscriptionsListenResult(_meta=meta)
+
+    async def _hold_idle(
+        self,
+        ctx: ServerRequestContext[Any, Any],
+        meta: dict[str, Any],
+        subscription_id: str | int,
+        *,
+        release: Callable[[], None] | None = None,
+    ) -> SubscriptionsListenResult:
+        """Acknowledge a stream that watches no task and hold it open until cancelled.
+
+        Args:
+            release: Frees a task-stream slot and bus subscription the caller
+                took; called first, so an idle stream holds no task-stream
+                resources.
+
+        Raises:
+            MCPError: ``-32603`` when ``max_idle_subscriptions`` streams are open
+                (raised before the acknowledgement).
+        """
+        if release is not None:
+            release()
+        if len(self._idle_streams) >= self._max_idle_subscriptions:
+            raise MCPError(INTERNAL_ERROR, "Idle listen stream limit reached")
+        slot = object()
+        self._idle_streams.add(slot)
+        try:
+            await self._send(ctx, self._acknowledgement([], meta), subscription_id)
+            # Nothing to report on, ever: keepalives come from the transport;
+            # the client's cancel or disconnect cancels this wait.
+            await anyio.sleep_forever()
+        finally:
+            self._idle_streams.discard(slot)
         return SubscriptionsListenResult(_meta=meta)
 
     @staticmethod
@@ -376,6 +438,7 @@ class TasksListenHandler:
 
 __all__ = [
     "DEFAULT_MAX_BUFFERED_EVENTS",
+    "DEFAULT_MAX_IDLE_SUBSCRIPTIONS",
     "DEFAULT_MAX_SUBSCRIPTIONS",
     "DEFAULT_RECONCILE_INTERVAL_SECONDS",
     "SUBSCRIPTIONS_LISTEN_METHOD",

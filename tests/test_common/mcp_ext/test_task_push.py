@@ -19,7 +19,7 @@ import asyncio
 import importlib
 import json
 import socket
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from itertools import count
 from typing import TYPE_CHECKING, Any
 
@@ -29,11 +29,11 @@ import uvicorn
 from mcp.server import Server, ServerRequestContext
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    INTERNAL_ERROR,
     CallToolRequestParams,
     CallToolResult,
     ListToolsResult,
     PaginatedRequestParams,
-    INTERNAL_ERROR,
     SubscriptionsListenRequestParams,
     TextContent,
     Tool,
@@ -68,6 +68,7 @@ SLOW_TOOL = "slow_tool"
 FRAME_TIMEOUT = 10.0
 RECONCILE_INTERVAL = 0.2
 QUIET_PERIOD = 1.0
+IDLE_CAP = 3
 
 
 # --------------------------------------------------------------------------- #
@@ -89,7 +90,10 @@ class PushHarness:
         self.tasks_ext = extensions.tasks_ext
         # Same wiring, with a short reconcile interval so tests stay fast.
         self.listen = TasksListenHandler(
-            self.tasks_ext, self.events, reconcile_interval=RECONCILE_INTERVAL
+            self.tasks_ext,
+            self.events,
+            reconcile_interval=RECONCILE_INTERVAL,
+            max_idle_subscriptions=IDLE_CAP,
         )
 
         async def list_tools(
@@ -368,8 +372,10 @@ async def test_unsupported_filter_kinds_are_not_acknowledged_and_stream_stays_op
             # client to re-listen on) until the client cancels it.
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(next_frame(), QUIET_PERIOD)
-            assert harness.listen.open_streams == 1
-        await _until(lambda: harness.listen.open_streams == 0)
+            # It holds an idle slot, not a task-stream slot.
+            assert harness.listen.idle_streams == 1
+            assert harness.listen.open_streams == 0
+        await _until(lambda: harness.listen.idle_streams == 0)
 
 
 async def test_listen_on_only_unknown_ids_stays_open(harness: PushHarness) -> None:
@@ -381,6 +387,46 @@ async def test_listen_on_only_unknown_ids_stays_open(harness: PushHarness) -> No
         assert ack["params"]["notifications"] == {}
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(next_frame(), QUIET_PERIOD)
+
+
+async def test_idle_streams_are_capped_and_cannot_starve_task_streams(
+    harness: PushHarness,
+) -> None:
+    task = await harness.store.create_task()
+    async with client_for(harness, declare_tasks=True) as client:
+        async with AsyncExitStack() as idle:
+            # Fill the idle cap with both kinds of stream that watch nothing.
+            for index in range(IDLE_CAP):
+                notifications = {TASK_IDS_FILTER_KEY: ["no-such-task"]} if index % 2 else {}
+                _sid, next_frame = await idle.enter_async_context(client.listen(notifications))
+                assert (await next_frame())["method"] == ACK_METHOD
+            assert harness.listen.idle_streams == IDLE_CAP
+            assert harness.listen.open_streams == 0
+
+            # Cap + 1: refused outright with an explicit error, not held open.
+            refused = await asyncio.wait_for(
+                client.request(SUBSCRIPTIONS_LISTEN_METHOD, {"notifications": {}}), FRAME_TIMEOUT
+            )
+            assert refused["error"]["code"] == INTERNAL_ERROR
+            refused = await asyncio.wait_for(
+                client.request(
+                    SUBSCRIPTIONS_LISTEN_METHOD,
+                    {"notifications": {TASK_IDS_FILTER_KEY: ["still-unknown"]}},
+                ),
+                FRAME_TIMEOUT,
+            )
+            assert refused["error"]["code"] == INTERNAL_ERROR
+            # The refused unknown-ids request left no task-stream slot behind.
+            assert harness.listen.open_streams == 0
+
+            # A real task listen still gets through while the idle cap is full.
+            async with client.listen({TASK_IDS_FILTER_KEY: [task.task_id]}) as (_sid, next_frame):
+                ack = await next_frame()
+                assert ack["params"]["notifications"] == {TASK_IDS_FILTER_KEY: [task.task_id]}
+                assert (await next_frame())["params"]["taskId"] == task.task_id
+                assert harness.listen.open_streams == 1
+        # Cancelling the idle streams (client disconnect) frees every slot.
+        await _until(lambda: harness.listen.idle_streams == 0 and harness.listen.open_streams == 0)
 
 
 async def test_unpublished_change_is_reconciled_from_the_store(harness: PushHarness) -> None:
@@ -487,7 +533,12 @@ async def test_bus_isolates_a_raising_listener() -> None:
 
 @pytest.mark.parametrize(
     "module",
-    ["ninja_coder.server", "ninja_researcher.server", "ninja_secretary.server", "ninja_agent.server"],
+    [
+        "ninja_coder.server",
+        "ninja_researcher.server",
+        "ninja_secretary.server",
+        "ninja_agent.server",
+    ],
 )
 def test_every_server_serves_task_push(
     module: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

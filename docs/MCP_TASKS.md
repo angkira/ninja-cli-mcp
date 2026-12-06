@@ -103,7 +103,11 @@ Frames on the stream (SSE on `POST /mcp`; every frame carries
 A stream that watches **no** task — no `taskIds`, only unknown ids, or only
 other filter kinds — stays open after the acknowledgement until the client
 cancels it (the core spec's long-lived stream); it never closes at once, so a
-client that re-listens on close does not spin. If a client stops reading and
+client that re-listens on close does not spin. Such idle streams have their
+own cap (32 per server, `DEFAULT_MAX_IDLE_SUBSCRIPTIONS`) separate from the
+task streams' (1024), so they can never starve real task listeners; past it the
+request is refused with `-32603` before any acknowledgement, and a slot is
+freed as soon as its client cancels or disconnects. If a client stops reading and
 the stream's backlog (1024 events) overflows, the stream ends with a
 `-32603` error instead of a successful result, and its subscription slot is
 freed at once: re-listen or poll `tasks/get`.
