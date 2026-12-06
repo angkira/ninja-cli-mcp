@@ -16,6 +16,11 @@ from ninja_coder.driver import NinjaConfig, _get_absolute_timeout, _get_inactivi
 from ninja_coder.models import ParallelPlanRequest, PlanStep, SequentialPlanRequest
 from ninja_coder.strategies.opencode_strategy import OpenCodeStrategy
 from ninja_coder.tools import ToolExecutor
+from ninja_common.defaults import (
+    DEFAULT_INACTIVITY_TIMEOUT_PARALLEL_SEC,
+    DEFAULT_INACTIVITY_TIMEOUT_QUICK_SEC,
+    DEFAULT_INACTIVITY_TIMEOUT_SEQUENTIAL_SEC,
+)
 
 
 _TIMEOUT_ENV_VARS = [
@@ -60,17 +65,22 @@ def test_opencode_get_timeout_env_overrides(strategy, monkeypatch):
 
 
 def test_inactivity_timeout_defaults(monkeypatch):
-    """Per-type inactivity defaults: quick=90s, sequential/parallel=180s."""
+    """Per-type inactivity defaults come from ninja_common.defaults."""
     monkeypatch.delenv("NINJA_INACTIVITY_TIMEOUT", raising=False)
+    for task_type in ("QUICK", "SEQUENTIAL", "PARALLEL"):
+        monkeypatch.delenv(f"NINJA_INACTIVITY_TIMEOUT_{task_type}", raising=False)
+    quick = float(DEFAULT_INACTIVITY_TIMEOUT_QUICK_SEC)
+    sequential = float(DEFAULT_INACTIVITY_TIMEOUT_SEQUENTIAL_SEC)
+    parallel = float(DEFAULT_INACTIVITY_TIMEOUT_PARALLEL_SEC)
 
-    assert _get_inactivity_timeout("quick") == 90.0
-    assert _get_inactivity_timeout("sequential") == 180.0
-    assert _get_inactivity_timeout("parallel") == 180.0
+    assert _get_inactivity_timeout("quick") == quick
+    assert _get_inactivity_timeout("sequential") == sequential
+    assert _get_inactivity_timeout("parallel") == parallel
     # Plan variants inherit their base type's default
-    assert _get_inactivity_timeout("sequential_plan") == 180.0
-    assert _get_inactivity_timeout("parallel_plan") == 180.0
+    assert _get_inactivity_timeout("sequential_plan") == sequential
+    assert _get_inactivity_timeout("parallel_plan") == parallel
     # Unknown types fall back to the quick default
-    assert _get_inactivity_timeout("something-else") == 90.0
+    assert _get_inactivity_timeout("something-else") == quick
 
 
 def test_inactivity_timeout_env_overrides_all_types(monkeypatch):
