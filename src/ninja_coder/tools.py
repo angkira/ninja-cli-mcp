@@ -45,6 +45,7 @@ from ninja_common.logging_utils import get_logger
 from ninja_common.metrics import MetricsTracker, create_task_metrics
 from ninja_common.path_utils import validate_repo_root
 from ninja_common.security import InputValidator, monitored, rate_limited
+from ninja_common.timeouts import Deadline
 
 
 logger = get_logger(__name__)
@@ -313,12 +314,26 @@ class ToolExecutor:
         # Execute with retry logic for aider errors
         last_result = None
         attempt = 0
+        # The request's own ``timeout_seconds`` (when given) bounds the WHOLE
+        # call, retries included: each attempt gets what is left and a spent
+        # budget stops the retry loop.
+        deadline = Deadline(request.timeout_seconds) if request.timeout_seconds else None
         for attempt in range(max_retries + 1):  # +1 for initial attempt
+            attempt_timeout: int | None = request.timeout_seconds
+            if deadline is not None:
+                if last_result is not None and deadline.exhausted():
+                    logger.warning(
+                        f"Simple task budget ({request.timeout_seconds}s) exhausted; not retrying"
+                    )
+                    break
+                attempt_timeout = deadline.attempt_timeout()
             if attempt > 0:
                 logger.info(
                     f"Retrying task (attempt {attempt + 1}/{max_retries + 1}) after aider error for client {client_id}"
                 )
-                await asyncio.sleep(retry_delay_sec)
+                await asyncio.sleep(
+                    deadline.clamp(retry_delay_sec) if deadline is not None else retry_delay_sec
+                )
 
             # Execute via AI code CLI
             try:
@@ -326,6 +341,7 @@ class ToolExecutor:
                     repo_root=request.repo_root,
                     step_id=f"simple_task_attempt_{attempt}",
                     instruction=instruction,
+                    timeout_sec=attempt_timeout,
                     task_type="quick",  # Simple tasks are always quick
                 )
             except BaseException as e:
@@ -563,9 +579,23 @@ class ToolExecutor:
         # fallback chain = single attempt (historical behavior).
         fallback_chain = parse_fallback_chain(self.driver.config.model)
         result = None
+        # The request's own ``timeout_seconds`` (when given) is the budget for
+        # the WHOLE call: each attempt gets what is left, and a spent budget
+        # stops the fallback chain instead of granting every model a fresh one.
+        plan_budget_s = self._estimate_sequential_timeout(request)
+        deadline = Deadline(plan_budget_s) if plan_budget_s else None
         # First iteration uses the primary model; each subsequent iteration
         # pins the next fallback via ``model_override``.
         for fallback_model in [None, *fallback_chain]:
+            attempt_timeout: int | None = plan_budget_s
+            if deadline is not None:
+                if result is not None and deadline.exhausted():
+                    logger.warning(
+                        f"Sequential plan budget ({plan_budget_s}s) exhausted; "
+                        f"not trying fallback model '{fallback_model}'"
+                    )
+                    break
+                attempt_timeout = deadline.attempt_timeout()
             if fallback_model is not None:
                 instruction["model_override"] = fallback_model
                 logger.warning(
@@ -577,7 +607,7 @@ class ToolExecutor:
                     repo_root=request.repo_root,
                     step_id=f"sequential_plan_{plan_task_id[:8]}",
                     instruction=instruction,
-                    timeout_sec=self._estimate_sequential_timeout(request),
+                    timeout_sec=attempt_timeout,
                     task_type="sequential_plan",
                 )
             except Exception as e:
@@ -678,9 +708,13 @@ class ToolExecutor:
 
         return plan_result
 
-    def _estimate_sequential_timeout(self, request: SequentialPlanRequest) -> None:
-        """Use the driver's task-type absolute timeout resolution."""
-        return None
+    def _estimate_sequential_timeout(self, request: SequentialPlanRequest) -> int | None:
+        """Resolve this call's CLI budget from the request's own ``timeout_seconds``.
+
+        ``None`` (the field was omitted) defers to the driver's per-task-type
+        timeout, which stays environment-configurable — exactly as before.
+        """
+        return request.timeout_seconds
 
     async def execute_plan_parallel(
         self, request: ParallelPlanRequest, client_id: str = "default"
@@ -749,9 +783,21 @@ class ToolExecutor:
         # per attempt). Empty fallback chain = single attempt (historical).
         fallback_chain = parse_fallback_chain(self.driver.config.model)
         result = None
+        # Same whole-call budget rule as the sequential path.
+        plan_budget_s = self._estimate_parallel_timeout(request)
+        deadline = Deadline(plan_budget_s) if plan_budget_s else None
         # First iteration uses the primary model; each subsequent iteration
         # pins the next fallback via ``model_override``.
         for fallback_model in [None, *fallback_chain]:
+            attempt_timeout: int | None = plan_budget_s
+            if deadline is not None:
+                if result is not None and deadline.exhausted():
+                    logger.warning(
+                        f"Parallel plan budget ({plan_budget_s}s) exhausted; "
+                        f"not trying fallback model '{fallback_model}'"
+                    )
+                    break
+                attempt_timeout = deadline.attempt_timeout()
             if fallback_model is not None:
                 instruction["model_override"] = fallback_model
                 logger.warning(
@@ -763,7 +809,7 @@ class ToolExecutor:
                     repo_root=request.repo_root,
                     step_id=f"parallel_plan_{plan_task_id[:8]}",
                     instruction=instruction,
-                    timeout_sec=self._estimate_parallel_timeout(request),
+                    timeout_sec=attempt_timeout,
                     task_type=task_type,
                 )
             except Exception as e:
@@ -864,9 +910,13 @@ class ToolExecutor:
 
         return plan_result
 
-    def _estimate_parallel_timeout(self, request: ParallelPlanRequest) -> None:
-        """Use the driver's task-type absolute timeout resolution."""
-        return None
+    def _estimate_parallel_timeout(self, request: ParallelPlanRequest) -> int | None:
+        """Resolve this call's CLI budget from the request's own ``timeout_seconds``.
+
+        ``None`` (the field was omitted) defers to the driver's per-task-type
+        timeout, which stays environment-configurable — exactly as before.
+        """
+        return request.timeout_seconds
 
     async def get_agents(
         self,
@@ -984,6 +1034,7 @@ class ToolExecutor:
                 repo_root=request.repo_root,
                 step_id=step_id,
                 instruction=instruction,
+                timeout_sec=request.timeout_seconds,
                 task_type="parallel",  # Multi-agent is like parallel execution
             )
 

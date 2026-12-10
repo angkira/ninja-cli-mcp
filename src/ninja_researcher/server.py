@@ -43,6 +43,7 @@ from ninja_common.mcp_meta import (
 )
 from ninja_common.mcp_tasks import SqliteTaskStore, make_session_progress_callback, task_scope
 from ninja_common.telemetry import configure_telemetry
+from ninja_common.timeouts import timeout_seconds_schema
 from ninja_researcher.models import (
     ArxivSearchRequest,
     ArxivSearchResult,
@@ -115,6 +116,10 @@ TOOLS: list[Tool] = [
                     "items": {"type": "string"},
                     "description": "Order matching sources first, preserving relative order",
                 },
+                "timeout_seconds": timeout_seconds_schema(
+                    180,
+                    "Budget for the search, page enrichment and synthesis of this question.",
+                ),
             },
             "required": ["query"],
         },
@@ -185,6 +190,11 @@ TOOLS: list[Tool] = [
                     "default": "comprehensive",
                     "description": "Report style when synthesize is enabled",
                 },
+                "timeout_seconds": timeout_seconds_schema(
+                    300,
+                    "Budget for multi-query search, enrichment and the written report; "
+                    "partial findings are returned when it runs out.",
+                ),
             },
             "required": ["topic"],
         },
@@ -228,6 +238,11 @@ TOOLS: list[Tool] = [
                         "synthesis engine is configured, else the template."
                     ),
                 },
+                "timeout_seconds": timeout_seconds_schema(
+                    180,
+                    "Budget for one synthesis pass over the given sources; the "
+                    "deterministic template is used when the LLM does not fit.",
+                ),
             },
             "required": ["topic", "sources"],
         },
@@ -248,6 +263,10 @@ TOOLS: list[Tool] = [
                     "default": [],
                     "description": "URLs to check against (auto-search if empty)",
                 },
+                "timeout_seconds": timeout_seconds_schema(
+                    120,
+                    "Budget for the optional search plus the LLM verdict.",
+                ),
             },
             "required": ["claim"],
         },
@@ -270,6 +289,11 @@ TOOLS: list[Tool] = [
                     "default": 500,
                     "description": "Maximum summary length in words",
                 },
+                "timeout_seconds": timeout_seconds_schema(
+                    180,
+                    "Budget for fetching and summarizing the URLs; leftovers are "
+                    "reported as skipped.",
+                ),
             },
             "required": ["urls"],
         },
@@ -355,6 +379,7 @@ TOOLS: list[Tool] = [
                             "enrich": {"type": "boolean"},
                             "synthesize": {"type": "boolean"},
                             "report_type": {"type": "string"},
+                            "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
                         },
                         "required": ["topic"],
                     },
@@ -381,6 +406,11 @@ TOOLS: list[Tool] = [
                     "default": "retry_backoff",
                     "description": "Behavior when a request returns a typed error",
                 },
+                "timeout_seconds": timeout_seconds_schema(
+                    600,
+                    "Budget for the whole serial batch; each sub-request is narrowed "
+                    "to what is left.",
+                ),
             },
             "required": ["requests"],
         },
