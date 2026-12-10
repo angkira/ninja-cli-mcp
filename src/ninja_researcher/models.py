@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from ninja_common.timeouts import MAX_TOOL_TIMEOUT_S
+
 
 def get_default_search_provider() -> str:
     """
@@ -35,6 +37,7 @@ class ErrorKind(str, Enum):
     upstream = "upstream"
     parse = "parse"
     env = "env"
+    timeout = "timeout"
 
 
 class ErrorInfo(BaseModel):
@@ -87,6 +90,15 @@ class QuickResearchRequest(BaseModel):
     prefer_domains: list[str] | None = Field(
         default=None, description="Order matching sources first, preserving relative order"
     )
+    timeout_seconds: int = Field(
+        default=180,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for the whole call, in seconds: search, page enrichment "
+            "and one synthesis pass. Partial findings are returned when it runs out."
+        ),
+    )
 
     @field_validator("include_domains", "exclude_domains", "prefer_domains")
     @classmethod
@@ -135,6 +147,15 @@ class DeepResearchRequest(BaseModel):
     prefer_domains: list[str] | None = Field(
         default=None, description="Order matching sources first, preserving relative order"
     )
+    timeout_seconds: int = Field(
+        default=300,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for the whole call, in seconds: multi-query search, page "
+            "enrichment and the written report. Partial findings are returned when it runs out."
+        ),
+    )
 
     @field_validator("include_domains", "exclude_domains", "prefer_domains")
     @classmethod
@@ -165,6 +186,15 @@ class GenerateReportRequest(BaseModel):
             "engine is configured and falls back to the deterministic template otherwise."
         ),
     )
+    timeout_seconds: int = Field(
+        default=180,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for the whole call, in seconds. When the LLM pass does not "
+            "fit, the deterministic template report is returned instead."
+        ),
+    )
 
 
 class FactCheckRequest(BaseModel):
@@ -174,6 +204,15 @@ class FactCheckRequest(BaseModel):
     sources: list[str] = Field(
         default_factory=list, description="URLs to check against (auto-search if empty)"
     )
+    timeout_seconds: int = Field(
+        default=120,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for the whole call, in seconds: optional search plus one "
+            "LLM verdict. The verdict is 'uncertain' when it runs out."
+        ),
+    )
 
 
 class SummarizeSourcesRequest(BaseModel):
@@ -182,6 +221,15 @@ class SummarizeSourcesRequest(BaseModel):
     urls: list[str] = Field(..., description="URLs to summarize")
     max_length: int = Field(
         default=500, ge=100, le=5000, description="Maximum summary length in words"
+    )
+    timeout_seconds: int = Field(
+        default=180,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for the whole call, in seconds. URLs not fetched inside it "
+            "are reported as skipped."
+        ),
     )
 
 
@@ -197,6 +245,15 @@ class DeepResearchBatchRequest(BaseModel):
     )
     on_error: Literal["continue", "abort", "retry_backoff"] = Field(
         default="retry_backoff", description="Behavior when a request returns a typed error"
+    )
+    timeout_seconds: int = Field(
+        default=600,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for the whole batch, in seconds. Each sub-request is narrowed "
+            "to whatever is left; later sub-requests are reported as not run when it runs out."
+        ),
     )
 
 

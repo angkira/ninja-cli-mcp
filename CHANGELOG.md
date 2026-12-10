@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Researcher: `deep_research` could never finish behind a relay. No researcher tool
+  declared a timeout, so the KnotGate adapter fell back to its 60 s default
+  (`mcpExecuteDeadline.ts`) and a legitimate multi-minute run died with
+  `MCP tool "ninja-researcher__researcher_deep_research" timed out after 60.0s`.
+  Every long-running tool now advertises `timeout_seconds` in its input schema
+  (researcher deep/quick/batch/report/fact-check/summarize: 300/180/600/180/120/180)
+  and honours it: searches, enrichment and synthesis are narrowed to the remaining
+  budget, and the call returns partial findings with a typed
+  `error.kind == "timeout"` instead of being killed outside it.
+- Agent: `agent_exec_command` / `agent_run_and_diagnose` advertised `timeout` with no
+  default, so a call that omitted it was relayed with the 60 s fallback while the tool
+  itself allowed 120 s. The schema now declares `default: 120` (min 1, max 3600).
+- Coder: `coder_*` plan tools advertised no timeout at all; they now declare
+  `timeout_seconds` (simple 600, sequential 900, parallel/multi-agent 1200) and pass it
+  to the driver as the budget for the whole call, retries and model fallbacks included.
+
+### Added
+- `ninja_common.timeouts`: one `Deadline` for per-call budget arithmetic plus the
+  shared `timeout_seconds` JSON-schema builder, so every server advertises the same
+  shape a relay needs (`type`, `minimum`, `maximum`, `default`).
+- `timeout_seconds` on `agent_exec_pipeline` (default 600): each step's own timeout is
+  narrowed to what is left, and steps that no longer fit are reported as skipped.
+
 ## 3.0.1 - 2026-12-06
 
 ### Fixed

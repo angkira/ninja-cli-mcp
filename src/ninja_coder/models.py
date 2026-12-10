@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from ninja_common.timeouts import MAX_TOOL_TIMEOUT_S
+
 
 class ExecutionMode(str, Enum):
     """Execution mode for plan steps."""
@@ -204,6 +206,16 @@ class SimpleTaskRequest(BaseModel):
         description="Model tier: smart, balanced, or fast. If unset, the default "
         "routing for the task type is used.",
     )
+    timeout_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for this call in seconds (1..3600), across retries. "
+            "Omit to use the code CLI's own configured timeout for a quick task "
+            f"(default {600}s)."
+        ),
+    )
 
 
 class SequentialPlanRequest(BaseModel):
@@ -236,6 +248,16 @@ class SequentialPlanRequest(BaseModel):
         description="Global deny glob patterns",
     )
     steps: list[PlanStep] = Field(..., description="Plan steps to execute in order")
+    timeout_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for this call in seconds (1..3600), across model "
+            "fallbacks. Omit to use the code CLI's own sequentially-configured timeout "
+            f"(default {900}s)."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -285,6 +307,16 @@ class ParallelPlanRequest(BaseModel):
         description="Global deny glob patterns",
     )
     steps: list[PlanStep] = Field(..., description="Plan steps to execute in parallel")
+    timeout_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for this call in seconds (1..3600), across model "
+            "fallbacks. Omit to use the code CLI's own parallel timeout "
+            f"(default {1200}s)."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -398,6 +430,15 @@ class MultiAgentTaskRequest(BaseModel):
     deny_globs: list[str] = Field(
         default_factory=list,
         description="Denied file patterns",
+    )
+    timeout_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for this call in seconds (1..3600). Omit to use the "
+            f"code CLI's own parallel timeout (default {1200}s)."
+        ),
     )
 
 
