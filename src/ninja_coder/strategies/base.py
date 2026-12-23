@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 
 if TYPE_CHECKING:
+    from ninja_coder.provider_errors import ProviderError
     from pathlib import Path
 
 
@@ -127,6 +128,10 @@ class ParsedResult:
 
     session_id: str | None = None
     """OpenCode session ID extracted from output (if available)."""
+
+    provider_error: ProviderError | None = None
+    """Typed provider refusal (quota, credits, auth, ...) read from the CLI's
+    JSON error events, when there was one."""
 
     no_changes_inferred: bool = False
     """True when ``success`` was downgraded only because the *text* output

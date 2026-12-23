@@ -3,6 +3,18 @@
 ## Unreleased
 
 ### Fixed
+- Coder: a provider refusal is now reported as what it is. opencode's JSON `error`
+  events were never read, so an HTTP 402 "Your OpenCode Go limit is used up" surfaced
+  as a bare "Task failed" after 4 s. `ninja_coder.provider_errors` classifies them
+  (`quota_exhausted`, `credits_empty`, `not_signed_in`, `unknown_model`, `rate_limited`,
+  `provider_unavailable`, `other`), keeps the provider's own sentence (cleaned of keys,
+  tokens, ids and long payloads) plus the reset time when given, and returns it as
+  `error` on `coder_simple_task`, `coder_execute_plan_*`, the multi-agent tool and the
+  `coder_submit_*` job result. Quota, credit, auth and unknown-model errors are never
+  retried and never trigger a silent switch to a fallback model; only rate limits and
+  provider outages are.
+- Coder: an unknown opencode failure now returns the exit code and the last meaningful
+  output lines instead of "Task failed".
 - Researcher: `deep_research` could never finish behind a relay. No researcher tool
   declared a timeout, so the KnotGate adapter fell back to its 60 s default
   (`mcpExecuteDeadline.ts`) and a legitimate multi-minute run died with

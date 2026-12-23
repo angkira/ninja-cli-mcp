@@ -33,6 +33,7 @@ from ninja_coder.models import (
     MultiAgentTaskResult,
     ParallelPlanRequest,
     PlanExecutionResult,
+    ProviderErrorInfo,
     QueryLogsRequest,
     QueryLogsResult,
     SequentialPlanRequest,
@@ -143,6 +144,12 @@ def is_model_side_error(result: NinjaResult) -> bool:
         True when the error signature indicates the model (not the
         request/auth) failed and a fallback model is worth trying.
     """
+    provider_error = getattr(result, "provider_error", None)
+    if provider_error is not None:
+        # The CLI told us exactly what happened: only transient kinds justify
+        # another attempt; a quota/auth/unknown-model refusal never does, and
+        # must not be papered over by silently switching model.
+        return bool(provider_error.retryable)
     text = "\n".join(
         [
             result.summary or "",
@@ -152,6 +159,20 @@ def is_model_side_error(result: NinjaResult) -> bool:
         ]
     )
     return any(pattern.search(text) for pattern in _MODEL_SIDE_ERROR_PATTERNS)
+
+
+def provider_error_info(result: NinjaResult) -> ProviderErrorInfo | None:
+    """Public, typed form of a failed result's provider error (``None`` if none)."""
+    error = getattr(result, "provider_error", None)
+    if error is None or result.success:
+        return None
+    return ProviderErrorInfo(
+        kind=error.kind.value,
+        message=error.message,
+        status=error.status,
+        reset_at=error.reset_at,
+        retryable=error.retryable,
+    )
 
 
 class ToolExecutor:
@@ -436,6 +457,7 @@ class ToolExecutor:
             notes=final_notes[:300] if final_notes else "",  # Ensure concise
             logs_ref=last_result.raw_logs_path,
             suspected_touched_paths=last_result.suspected_touched_paths[:10],  # Max 10 paths
+            error=provider_error_info(last_result),
         )
 
     def _log_outcome(
@@ -682,6 +704,7 @@ class ToolExecutor:
                 f"{plan_result.notes}\n{result.notes}" if plan_result.notes else result.notes
             )[:500]
         plan_result.patch_path = result.patch_path
+        plan_result.error = provider_error_info(result)
 
         # 5. Record metrics
         duration = time.time() - start_time
@@ -884,6 +907,7 @@ class ToolExecutor:
                 f"{plan_result.notes}\n{result.notes}" if plan_result.notes else result.notes
             )[:500]
         plan_result.patch_path = result.patch_path
+        plan_result.error = provider_error_info(result)
 
         # 5. Record metrics
         duration = time.time() - start_time
@@ -1055,6 +1079,7 @@ class ToolExecutor:
                     agents_used=agents,
                     suspected_touched_paths=result.suspected_touched_paths,
                     session_id=None,  # Session support removed
+                    error=provider_error_info(result),
                 )
 
         except Exception as e:

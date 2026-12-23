@@ -331,6 +331,31 @@ class ParallelPlanRequest(BaseModel):
 # ============================================================================
 
 
+class ProviderErrorInfo(BaseModel):
+    """Machine-readable reason the model provider refused the work.
+
+    Lets a calling agent tell an empty subscription from a broken tool.
+    """
+
+    kind: Literal[
+        "quota_exhausted",
+        "credits_empty",
+        "not_signed_in",
+        "unknown_model",
+        "rate_limited",
+        "provider_unavailable",
+        "other",
+    ] = Field(..., description="Error classification")
+    message: str = Field(..., description="Provider's own sentence, cleaned of keys and payloads")
+    status: int | None = Field(default=None, description="HTTP status, when the provider gave one")
+    reset_at: str | None = Field(
+        default=None, description="When the limit resets, as the provider phrased it"
+    )
+    retryable: bool = Field(
+        default=False, description="True only for transient errors; quota/auth are never retried"
+    )
+
+
 class StepResult(BaseModel):
     """Result of a single plan step execution."""
 
@@ -365,6 +390,9 @@ class SimpleTaskResult(BaseModel):
         default_factory=list,
         description="Paths that were likely modified (best-effort)",
     )
+    error: ProviderErrorInfo | None = Field(
+        default=None, description="Typed provider failure (quota, credits, auth, ...)"
+    )
 
 
 class PlanExecutionResult(BaseModel):
@@ -383,6 +411,9 @@ class PlanExecutionResult(BaseModel):
         description="Path to a git patch of the agent's changes (worktree mode)",
     )
     notes: str = Field(default="", description="Additional notes or warnings")
+    error: ProviderErrorInfo | None = Field(
+        default=None, description="Typed provider failure (quota, credits, auth, ...)"
+    )
     execution_time: float | None = Field(
         None,
         description="Total execution time in seconds",
@@ -454,6 +485,9 @@ class MultiAgentTaskResult(BaseModel):
         description="Files modified",
     )
     session_id: str | None = Field(None, description="Session ID if session was used")
+    error: ProviderErrorInfo | None = Field(
+        default=None, description="Typed provider failure (quota, credits, auth, ...)"
+    )
     message: str = Field(..., description="Result message")
 
 

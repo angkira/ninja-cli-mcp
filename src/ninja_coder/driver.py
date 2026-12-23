@@ -36,6 +36,7 @@ from ninja_coder.models import (
     PlanStep,
     TaskComplexity,
 )
+from ninja_coder.provider_errors import ProviderError
 from ninja_coder.safety import validate_task_safety
 from ninja_coder.sessions import SessionManager
 from ninja_coder.strategies import CLIStrategyRegistry
@@ -415,6 +416,7 @@ class NinjaResult:
     worktree_branch: str | None = None  # Feature branch when worktree isolation was used
     worktree_path: str | None = None  # Detached worktree path when isolation was used
     patch_path: str | None = None  # Path to the written agent-output patch (worktree mode)
+    provider_error: ProviderError | None = None  # Typed provider refusal (quota, auth, ...)
 
 
 class InstructionBuilder:
@@ -2292,6 +2294,7 @@ class NinjaDriver:
                     stderr=stderr,
                     model_used=model,
                     aider_error_detected=retryable,  # Generic retryable error flag
+                    provider_error=parsed.provider_error,
                 ),
                 worktree_info,
             )
@@ -2680,6 +2683,7 @@ class NinjaDriver:
                 stderr=stderr,
                 model_used=model,
                 aider_error_detected=parsed.retryable_error,
+                provider_error=parsed.provider_error,
                 session_id=parsed.session_id,  # Include extracted session ID
             )
 
