@@ -1022,6 +1022,7 @@ class ToolExecutor:
                     summary="❌ Multi-agent orchestration requires OpenCode CLI",
                     notes="Current CLI does not support multi-agent mode. Set NINJA_CODE_BIN=opencode",
                     agents_used=[],
+                    message="❌ Multi-agent orchestration requires OpenCode CLI",
                 )
 
             # Import multi-agent orchestrator
@@ -1070,6 +1071,7 @@ class ToolExecutor:
                     agents_used=agents,
                     suspected_touched_paths=result.suspected_touched_paths,
                     session_id=None,  # Session support removed
+                    message=result.summary,
                 )
             else:
                 return MultiAgentTaskResult(
@@ -1080,6 +1082,7 @@ class ToolExecutor:
                     suspected_touched_paths=result.suspected_touched_paths,
                     session_id=None,  # Session support removed
                     error=provider_error_info(result),
+                    message=result.summary,
                 )
 
         except Exception as e:
@@ -1089,6 +1092,7 @@ class ToolExecutor:
                 summary=f"❌ Failed to execute multi-agent task: {str(e)[:100]}",
                 notes=str(e),
                 agents_used=[],
+                message=f"❌ Failed to execute multi-agent task: {str(e)[:100]}",
             )
 
     async def list_branches(
