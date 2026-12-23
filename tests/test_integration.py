@@ -7,7 +7,7 @@ These tests require:
 - NINJA_MODEL configured
 - Perplexity API key for researcher (optional)
 
-Run with: pytest tests/test_integration.py -v -s
+Run with: NINJA_LIVE_OPENCODE=1 pytest tests/test_integration.py -v -s
 """
 
 from __future__ import annotations
@@ -25,6 +25,15 @@ from ninja_coder.models import TaskComplexity
 
 pytestmark = pytest.mark.integration
 OPENCODE_AVAILABLE = shutil.which("opencode") is not None
+
+#: These tests run the real opencode CLI against a real model: they spend the
+#: operator's provider quota, need a signed-in account and fail when it is
+#: empty, so they are opt-in. Assertions are unchanged; set
+#: ``NINJA_LIVE_OPENCODE=1`` to run them.
+LIVE_OPENCODE = pytest.mark.skipif(
+    os.environ.get("NINJA_LIVE_OPENCODE") != "1",
+    reason="live opencode call; set NINJA_LIVE_OPENCODE=1 to run",
+)
 
 
 @pytest.fixture
@@ -166,6 +175,7 @@ def test_model_selection_for_task_types(skip_if_no_api_key, real_driver):
     assert parallel_rec.model is not None
 
 
+@LIVE_OPENCODE
 @pytest.mark.skipif(not OPENCODE_AVAILABLE, reason="opencode CLI is not installed")
 @pytest.mark.slow
 @pytest.mark.asyncio
@@ -221,6 +231,7 @@ async def test_quick_task_execution(skip_if_no_api_key, real_driver, test_repo):
     print(example_content)
 
 
+@LIVE_OPENCODE
 @pytest.mark.skipif(not OPENCODE_AVAILABLE, reason="opencode CLI is not installed")
 @pytest.mark.slow
 @pytest.mark.asyncio
@@ -296,6 +307,7 @@ async def test_multi_agent_task_execution(
     print("  Error handling: division by zero implemented")
 
 
+@LIVE_OPENCODE
 @pytest.mark.skipif(not OPENCODE_AVAILABLE, reason="opencode CLI is not installed")
 @pytest.mark.slow
 @pytest.mark.asyncio
@@ -351,6 +363,7 @@ async def test_session_continuation(skip_if_no_api_key, real_driver, test_repo):
     print("\n✓ Session continuation successful!")
 
 
+@LIVE_OPENCODE
 @pytest.mark.skipif(not OPENCODE_AVAILABLE, reason="opencode CLI is not installed")
 @pytest.mark.asyncio
 async def test_structured_logging_integration(skip_if_no_api_key, real_driver, test_repo):
