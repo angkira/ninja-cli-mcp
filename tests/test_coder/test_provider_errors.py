@@ -9,6 +9,7 @@ captured envelope (``type=error`` / ``error.type`` / ``error.message`` /
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,9 @@ def error_event(error_type: str, message: str, status: int | None, **body_extra:
 
 
 def parse(stdout: str, stderr: str = "", exit_code: int = 1):
-    return OpenCodeStrategy.__new__(OpenCodeStrategy).parse_output(stdout, stderr, exit_code)
+    return OpenCodeStrategy("opencode", SimpleNamespace(openai_api_key=None)).parse_output(
+        stdout, stderr, exit_code
+    )
 
 
 def test_captured_quota_event_is_typed() -> None:
@@ -61,7 +64,7 @@ def test_captured_quota_result_is_not_retried_or_fallback() -> None:
     result = parse(FIXTURE.read_text())
     assert not result.success
     assert not result.retryable_error
-    assert result.summary.startswith("❌ Provider quota used up:")
+    assert result.summary.startswith("❌ Provider quota used up.")
     assert "limit is used up" in result.summary
     assert result.provider_error is not None
 
@@ -90,12 +93,36 @@ def test_quota_error_with_exit_zero_still_fails() -> None:
 @pytest.mark.parametrize(
     ("error_type", "message", "status", "kind", "retryable"),
     [
-        ("provider.quota", "Usage limit reached. Resets in 3 hours.", 429, ProviderErrorKind.quota_exhausted, False),
-        ("provider.credits", "Insufficient credits, add balance.", 402, ProviderErrorKind.credits_empty, False),
-        ("provider.auth", "Unauthorized: please log in.", 401, ProviderErrorKind.not_signed_in, False),
+        (
+            "provider.quota",
+            "Usage limit reached. Resets in 3 hours.",
+            429,
+            ProviderErrorKind.quota_exhausted,
+            False,
+        ),
+        (
+            "provider.credits",
+            "Insufficient credits, add balance.",
+            402,
+            ProviderErrorKind.credits_empty,
+            False,
+        ),
+        (
+            "provider.auth",
+            "Unauthorized: please log in.",
+            401,
+            ProviderErrorKind.not_signed_in,
+            False,
+        ),
         ("provider.model", "Model foo/bar not found", 404, ProviderErrorKind.unknown_model, False),
         ("provider.rate_limit", "Too many requests", 429, ProviderErrorKind.rate_limited, True),
-        ("provider.unavailable", "Service temporarily unavailable", 503, ProviderErrorKind.provider_unavailable, True),
+        (
+            "provider.unavailable",
+            "Service temporarily unavailable",
+            503,
+            ProviderErrorKind.provider_unavailable,
+            True,
+        ),
         ("provider.weird", "something odd happened", 418, ProviderErrorKind.other, False),
     ],
 )
@@ -112,20 +139,26 @@ def test_kinds(error_type, message, status, kind, retryable) -> None:
 
 
 def test_reset_time_from_sentence_and_body() -> None:
-    sentence = parse_provider_error(error_event("provider.quota", "Limit used up. Resets in 3 hours.", 429))
+    sentence = parse_provider_error(
+        error_event("provider.quota", "Limit used up. Resets in 3 hours.", 429)
+    )
     assert sentence is not None and sentence.reset_at == "3 hours"
     body = parse_provider_error(
         error_event("provider.quota", "Limit used up", 429, resetAt="2026-12-24T00:00:00Z")
     )
     assert body is not None and body.reset_at == "2026-12-24T00:00:00Z"
-    assert "2026-12-24" in parse(error_event("provider.quota", "Limit used up", 429, resetAt="2026-12-24T00:00:00Z")).notes
+    assert (
+        "2026-12-24"
+        in parse(
+            error_event("provider.quota", "Limit used up", 429, resetAt="2026-12-24T00:00:00Z")
+        ).notes
+    )
 
 
 def test_message_is_cleaned_of_keys_and_payloads() -> None:
     dirty = (
         "Bad key sk-abcdefghijklmnop1234 with Bearer abcdefgh12345678 and "
-        "api_key=hunter2hunter2 see https://example.com/console/wrk_ABC123/billing?x=1 "
-        + "z" * 500
+        "api_key=hunter2hunter2 see https://example.com/console/wrk_ABC123/billing?x=1 " + "z" * 500
     )
     clean = sanitize_message(dirty)
     for leaked in ("sk-abcdef", "abcdefgh12345678", "hunter2", "wrk_ABC123", "/billing"):
@@ -136,14 +169,20 @@ def test_message_is_cleaned_of_keys_and_payloads() -> None:
 
 def test_last_error_event_wins_and_non_json_ignored() -> None:
     out = "\n".join(
-        ["garbage {", error_event("provider.rate_limit", "Too many requests", 429), error_event("provider.quota", "Limit used up", 402)]
+        [
+            "garbage {",
+            error_event("provider.rate_limit", "Too many requests", 429),
+            error_event("provider.quota", "Limit used up", 402),
+        ]
     )
     error = parse_provider_error(out)
     assert error is not None and error.kind is ProviderErrorKind.quota_exhausted
 
 
 def test_unknown_failure_shows_last_lines_not_bare_task_failed() -> None:
-    result = parse(STEP_START, stderr="warming up\nfatal: cannot open session store\nexiting\n", exit_code=2)
+    result = parse(
+        STEP_START, stderr="warming up\nfatal: cannot open session store\nexiting\n", exit_code=2
+    )
     assert not result.success
     assert result.summary != "❌ Task failed"
     assert "cannot open session store" in result.summary

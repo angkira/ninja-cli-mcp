@@ -13,8 +13,9 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 
 if TYPE_CHECKING:
-    from ninja_coder.provider_errors import ProviderError
     from pathlib import Path
+
+    from ninja_coder.provider_errors import ProviderError
 
 
 #: Provider API-key env vars that must never be inherited by a spawned CLI from

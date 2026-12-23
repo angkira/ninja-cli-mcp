@@ -36,7 +36,6 @@ from ninja_coder.models import (
     PlanStep,
     TaskComplexity,
 )
-from ninja_coder.provider_errors import ProviderError
 from ninja_coder.safety import validate_task_safety
 from ninja_coder.sessions import SessionManager
 from ninja_coder.strategies import CLIStrategyRegistry
@@ -74,6 +73,7 @@ from ninja_common.telemetry import with_trace_context
 
 
 if TYPE_CHECKING:
+    from ninja_coder.provider_errors import ProviderError
     from ninja_coder.strategies.base import ParsedResult
 
 

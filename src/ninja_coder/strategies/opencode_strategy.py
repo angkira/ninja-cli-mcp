@@ -16,6 +16,11 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ninja_coder.provider_errors import (
+    last_meaningful_lines,
+    parse_provider_error,
+)
+
 # Daemon removed - using simple subprocess mode for reliability
 from ninja_coder.strategies.base import (
     CLICapabilities,
@@ -23,13 +28,9 @@ from ninja_coder.strategies.base import (
     ParsedResult,
     subprocess_env,
 )
-from ninja_coder.provider_errors import (
-    ProviderError,
-    last_meaningful_lines,
-    parse_provider_error,
-)
 from ninja_common.defaults import KNOWN_MODEL_PROVIDER_PREFIXES
 from ninja_common.logging_utils import get_logger
+from ninja_common.redaction import credential_values
 
 
 if TYPE_CHECKING:
@@ -403,7 +404,10 @@ class OpenCodeStrategy:
 
         # The CLI's own JSON error events are the authoritative account of a
         # provider refusal; read them before any text heuristics.
-        provider_error = parse_provider_error(stdout)
+        secrets = credential_values(
+            extra=[getattr(getattr(self, "config", None), "openai_api_key", None)]
+        )
+        provider_error = parse_provider_error(stdout, secrets)
 
         # A genuine auth marker is a failure even when the CLI exited 0.
         if _is_auth_failure(error_window):
@@ -603,15 +607,15 @@ class OpenCodeStrategy:
         # must not trigger a silent switch to another model.
         if not success and provider_error is not None:
             summary = provider_error.summary
-            notes = provider_error.message
+            notes = f"Provider output (untrusted): {provider_error.message}"
             if provider_error.reset_at:
                 notes = f"{notes} (resets: {provider_error.reset_at})"
             retryable_error = provider_error.retryable
         elif not success and summary == "❌ Task failed":
             # Unknown failure: show the CLI's last words, never a bare message.
-            tail = last_meaningful_lines(stdout, stderr)
+            tail = last_meaningful_lines(stdout, stderr, known_values=secrets)
             if tail:
-                summary = f"❌ Task failed (exit {exit_code}): {tail}"[:300]
+                summary = f"❌ Task failed (exit {exit_code}). Last output: {tail}"[:400]
                 notes = notes or tail
             else:
                 summary = f"❌ Task failed (exit {exit_code}) with no error output"
