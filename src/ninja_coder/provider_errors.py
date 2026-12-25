@@ -206,8 +206,10 @@ def _error_from_event(
         err = {"message": err}
     if not isinstance(err, dict):
         return None
-    data = err.get("data") if isinstance(err.get("data"), dict) else {}
-    response = err.get("response") if isinstance(err.get("response"), dict) else {}
+    raw_data = err.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+    raw_response = err.get("response")
+    response: dict[str, Any] = raw_response if isinstance(raw_response, dict) else {}
     body = _loads_dict(response.get("body") or data.get("responseBody"))
 
     raw_message = str(
