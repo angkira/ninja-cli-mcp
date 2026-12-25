@@ -124,6 +124,7 @@ WRITE_PATTERNS: tuple[re.Pattern[str], ...] = (
 #: unquoted arrows (``a->b``, ``a=>b``) never match.
 _REDIRECT_RE: re.Pattern[str] = re.compile(r"(?:^|[|;&\s\w)\]}])(?:\d+)?>>?\s*(\S+)")
 
+
 def redact_text(text: str) -> str:
     """Redact secret-like shapes from free text.
 
