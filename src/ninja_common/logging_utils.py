@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from ninja_common.path_utils import ensure_internal_dirs
+from ninja_common.redaction import credential_values, redact_secrets
 
 
 # Configure root logger
@@ -112,28 +112,7 @@ class TaskLogger:
         if not isinstance(text, str):
             return text
 
-        # Patterns to redact
-        patterns = [
-            # API keys (common formats)
-            # Note: OpenRouter keys have format sk-or-v1-... with hyphens
-            (r"(sk-[a-zA-Z0-9_-]{20,})", "[REDACTED_API_KEY]"),
-            (r"(api[_-]key[a-zA-Z0-9]{10,})", "[REDACTED_API_KEY]"),
-            (r"(token[a-zA-Z0-9]{10,})", "[REDACTED_TOKEN]"),
-            # Passwords in various formats
-            (
-                r'(["\']?(password|passwd|pwd)["\']?\s*[:=]\s*["\'][^"\']{3,}["\'])',
-                "[REDACTED_PASSWORD]",
-            ),
-            (r'(["\']?(secret|key)["\']?\s*[:=]\s*["\'][^"\']{3,}["\'])', "[REDACTED_SECRET]"),
-            # Email addresses (basic pattern)
-            (r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})", "[REDACTED_EMAIL]"),
-        ]
-
-        redacted_text = text
-        for pattern, replacement in patterns:
-            redacted_text = re.sub(pattern, replacement, redacted_text, flags=re.IGNORECASE)
-
-        return redacted_text
+        return redact_secrets(text, credential_values())
 
     def log(self, level: str, message: str, **extra: Any) -> None:
         """

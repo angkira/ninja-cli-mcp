@@ -19,6 +19,7 @@ import httpx
 from ninja_common.logging_utils import get_logger
 from ninja_common.rate_balancer import rate_balanced
 from ninja_common.security import monitored
+from ninja_common.timeouts import Deadline
 from ninja_researcher.arxiv import arxiv_search as arxiv_search_infra
 from ninja_researcher.arxiv import fetch_paper as fetch_paper_infra
 from ninja_researcher.arxiv import parse_arxiv_id
@@ -59,13 +60,17 @@ logger = get_logger(__name__)
 
 _ARXIV_MIN_SPACING_S = 3.0
 _ARXIV_MAX_BACKOFF_S = 120.0
-_BATCH_WALL_LIMIT_S = 600.0
+#: Per-page enrichment timeout; the call's own budget narrows it further.
+_ENRICH_TIMEOUT_S = 15.0
+#: Per-page fetch timeout used by ``summarize_sources``.
+_SUMMARIZE_FETCH_TIMEOUT_S = 30.0
 
 _arxiv_gate_lock: asyncio.Lock | None = None
 _last_arxiv_call = 0.0
 
 _ERROR_SEVERITY: dict[ErrorKind, int] = {
     ErrorKind.rate_limited: 0,
+    ErrorKind.timeout: 1,
     ErrorKind.upstream: 1,
     ErrorKind.parse: 2,
     ErrorKind.env: 3,
@@ -103,6 +108,10 @@ def _error_from_exception(exc: BaseException) -> ErrorInfo:
         )
     if isinstance(exc, (ImportError, ModuleNotFoundError)):
         return _env_error(exc)
+    if isinstance(exc, TimeoutError):
+        # asyncio.wait_for / asyncio.wait cancels with a bare TimeoutError when
+        # the tool's own ``timeout_seconds`` budget runs out.
+        return ErrorInfo(kind=ErrorKind.timeout, message="Operation exceeded its time budget")
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         if status == 429:
@@ -290,6 +299,8 @@ class ResearchToolExecutor:
         topic: str,
         sources: list[dict[str, Any]],
         report_type: str,
+        *,
+        timeout_s: float = 90.0,
     ) -> str:
         """
         Build a written report from gathered sources.
@@ -302,6 +313,7 @@ class ResearchToolExecutor:
             topic: Report topic.
             sources: Deduplicated source dicts.
             report_type: Report style.
+            timeout_s: What is left of the caller's budget, in seconds.
 
         Returns:
             Markdown report text, or ``""`` when synthesis is unavailable.
@@ -310,7 +322,7 @@ class ResearchToolExecutor:
         if engine is None:
             return ""
         try:
-            return await synthesize_report(engine, topic, sources, report_type)
+            return await synthesize_report(engine, topic, sources, report_type, timeout_s=timeout_s)
         except Exception as e:
             logger.warning(f"Report synthesis failed: {e}")
             return ""
@@ -338,6 +350,8 @@ class ResearchToolExecutor:
         """
         logger.info(f"Quick research for '{request.query}' (client: {client_id})")
 
+        deadline = Deadline(request.timeout_seconds)
+
         try:
             provider_name = self._resolve_provider_name(request.search_provider)
             provider = self.provider_factory.get_provider(provider_name)
@@ -358,18 +372,26 @@ class ResearchToolExecutor:
             sources: list[dict[str, Any]]
 
             if provider_name == "perplexity":
-                data = await provider.research(request.query, max_results=request.max_results)
+                data = await asyncio.wait_for(
+                    provider.research(request.query, max_results=request.max_results),
+                    timeout=deadline.remaining(),
+                )
                 answer = str(data.get("answer") or "")
                 model = str(data.get("model") or "")
                 sources = list(data.get("sources") or [])
             else:
-                raw = await provider.search(request.query, max_results=request.max_results)
+                raw = await asyncio.wait_for(
+                    provider.search(request.query, max_results=request.max_results),
+                    timeout=deadline.remaining(),
+                )
                 sources = list(raw)
 
                 engine = resolve_synthesis_engine()
-                if engine is not None and sources:
+                if engine is not None and sources and not deadline.exhausted():
                     try:
-                        answer = await synthesize_answer(engine, request.query, sources)
+                        answer = await synthesize_answer(
+                            engine, request.query, sources, timeout_s=deadline.remaining()
+                        )
                         model = engine.label
                     except Exception as e:
                         logger.warning(f"Quick-research synthesis failed: {e}")
@@ -381,8 +403,8 @@ class ResearchToolExecutor:
                 request.prefer_domains,
             )
 
-            if request.enrich and sources:
-                sources = await enrich_sources(sources)
+            if request.enrich and sources and not deadline.exhausted():
+                sources = await enrich_sources(sources, timeout_s=deadline.clamp(_ENRICH_TIMEOUT_S))
 
             return QuickResearchResult(
                 status="ok",
@@ -420,6 +442,9 @@ class ResearchToolExecutor:
         """
         logger.info(f"Deep research on '{request.topic}' (client: {client_id})")
 
+        deadline = Deadline(request.timeout_seconds)
+        budget_exhausted = False
+
         try:
             queries = request.queries
             if not queries:
@@ -441,7 +466,29 @@ class ResearchToolExecutor:
                 async with semaphore:
                     return await provider.search(query, max_results=per_query)
 
-            raw = await asyncio.gather(*[search_query(q) for q in queries], return_exceptions=True)
+            # Stop searching when the call's budget runs out instead of being
+            # killed by the caller: whatever finished in time is still reported.
+            tasks = [asyncio.create_task(search_query(q)) for q in queries]
+            done, pending = await asyncio.wait(tasks, timeout=deadline.remaining())
+            if pending:
+                budget_exhausted = True
+                logger.warning(
+                    f"Deep research budget ({request.timeout_seconds}s) exhausted with "
+                    f"{len(pending)} of {len(tasks)} queries still running"
+                )
+
+            raw: list[Any] = []
+            for task in tasks:
+                if task in done:
+                    try:
+                        raw.append(task.result())
+                    except BaseException as exc:  # one failed query must not sink the rest
+                        raw.append(exc)
+                else:
+                    task.cancel()
+                    raw.append(TimeoutError("search exceeded the research budget"))
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
             errors: list[ErrorInfo] = []
             seen_urls: set[str] = set()
@@ -472,21 +519,49 @@ class ResearchToolExecutor:
             )
 
             if request.enrich and sources:
-                sources = await enrich_sources(sources)
+                if deadline.exhausted():
+                    budget_exhausted = True
+                else:
+                    sources = await enrich_sources(
+                        sources, timeout_s=deadline.clamp(_ENRICH_TIMEOUT_S)
+                    )
 
             report = ""
             if request.synthesize and sources:
-                report = await self._synthesize(request.topic, sources, request.report_type)
+                if deadline.exhausted():
+                    budget_exhausted = True
+                else:
+                    report = await self._synthesize(
+                        request.topic,
+                        sources,
+                        request.report_type,
+                        timeout_s=deadline.remaining(),
+                    )
 
             if sources:
+                summary = f"Found {len(sources)} unique sources across {len(queries)} queries"
+                if budget_exhausted:
+                    summary += f" (stopped at the {request.timeout_seconds}s budget)"
                 return ResearchResult(
-                    status="ok",
+                    status="partial" if budget_exhausted else "ok",
                     topic=request.topic,
                     sources_found=len(sources),
                     sources=sources,
-                    summary=f"Found {len(sources)} unique sources across {len(queries)} queries",
+                    summary=summary,
                     report=report,
                     provider=provider_name,
+                    error=(
+                        ErrorInfo(
+                            kind=ErrorKind.timeout,
+                            message=(
+                                "Research budget of "
+                                f"{request.timeout_seconds}s was exhausted; "
+                                "partial findings returned"
+                            ),
+                        )
+                        if budget_exhausted
+                        else None
+                    ),
                 )
 
             if errors:
@@ -607,25 +682,28 @@ class ResearchToolExecutor:
         """
         logger.info(f"Deep research batch of {len(request.requests)} (client: {client_id})")
 
-        started = time.monotonic()
+        deadline = Deadline(request.timeout_seconds)
         total = len(request.requests)
         results: list[ResearchResult] = []
 
         try:
             for index, sub_request in enumerate(request.requests):
-                if time.monotonic() - started > _BATCH_WALL_LIMIT_S:
+                if deadline.exhausted():
                     return DeepResearchBatchResult(
                         status="timeout",
                         total=total,
                         completed=len(results),
                         results=results,
                         error=ErrorInfo(
-                            kind=ErrorKind.upstream,
-                            message="Batch wall-clock limit exceeded",
+                            kind=ErrorKind.timeout,
+                            message=(
+                                f"Batch budget of {request.timeout_seconds}s was exhausted "
+                                f"after {len(results)} of {total} request(s)"
+                            ),
                         ),
                     )
 
-                result = await self._run_batch_request(sub_request, request, client_id)
+                result = await self._run_batch_request(sub_request, request, client_id, deadline)
                 results.append(result)
 
                 if result.error is not None and request.on_error == "abort":
@@ -638,7 +716,7 @@ class ResearchToolExecutor:
                     )
 
                 if index < total - 1 and request.inter_call_delay_s > 0:
-                    await asyncio.sleep(request.inter_call_delay_s)
+                    await asyncio.sleep(deadline.clamp(request.inter_call_delay_s))
 
             status = "ok" if all(r.error is None for r in results) else "partial"
             return DeepResearchBatchResult(
@@ -663,18 +741,28 @@ class ResearchToolExecutor:
         sub_request: DeepResearchRequest,
         batch: DeepResearchBatchRequest,
         client_id: str,
+        deadline: Deadline,
     ) -> ResearchResult:
         """
         Run one batch sub-request, applying the configured error policy.
+
+        The sub-request's own ``timeout_seconds`` is narrowed to whatever is
+        left of the batch budget, so the sum of the sub-requests can never
+        outlive the value the batch declared.
 
         Args:
             sub_request: The individual deep-research request.
             batch: The enclosing batch request (policy source).
             client_id: Client identifier.
+            deadline: The batch's wall-clock budget.
 
         Returns:
             The (possibly retried) research result.
         """
+        remaining = deadline.remaining()
+        if remaining < sub_request.timeout_seconds:
+            sub_request = sub_request.model_copy(update={"timeout_seconds": max(1, int(remaining))})
+
         result = await self.deep_research(sub_request, client_id=client_id)
 
         if (
@@ -685,9 +773,16 @@ class ResearchToolExecutor:
             return result
 
         for attempt in range(1, 3):
+            if deadline.exhausted():
+                break
             delay = max(result.error.retry_after_s or 0.0, (2**attempt) * 10)
             delay = min(delay, _ARXIV_MAX_BACKOFF_S)
-            await asyncio.sleep(delay)
+            await asyncio.sleep(deadline.clamp(delay))
+            if deadline.exhausted():
+                break
+            sub_request = sub_request.model_copy(
+                update={"timeout_seconds": max(1, int(deadline.remaining()))}
+            )
             result = await self.deep_research(sub_request, client_id=client_id)
             if result.error is None or result.error.kind != ErrorKind.rate_limited:
                 break
@@ -714,6 +809,8 @@ class ResearchToolExecutor:
             f"Generating {request.report_type} report on '{request.topic}' (client: {client_id})"
         )
 
+        deadline = Deadline(request.timeout_seconds)
+
         try:
             if not request.sources:
                 return ReportResult(
@@ -726,12 +823,16 @@ class ResearchToolExecutor:
             report = ""
             model = ""
 
-            if request.use_llm is not False:
+            if request.use_llm is not False and not deadline.exhausted():
                 engine = resolve_synthesis_engine()
                 if engine is not None:
                     try:
                         report = await synthesize_report(
-                            engine, request.topic, request.sources, request.report_type
+                            engine,
+                            request.topic,
+                            request.sources,
+                            request.report_type,
+                            timeout_s=deadline.remaining(),
                         )
                         model = engine.label
                     except Exception as e:
@@ -893,6 +994,8 @@ class ResearchToolExecutor:
         """
         logger.info(f"Fact checking claim (client: {client_id})")
 
+        deadline = Deadline(request.timeout_seconds)
+
         try:
             sources = request.sources
 
@@ -901,7 +1004,10 @@ class ResearchToolExecutor:
                 provider = self.provider_factory.get_provider(provider_name)
 
                 try:
-                    search_results = await provider.search(request.claim, max_results=5)
+                    search_results = await asyncio.wait_for(
+                        provider.search(request.claim, max_results=5),
+                        timeout=deadline.remaining(),
+                    )
                 except Exception as e:
                     logger.error(f"Search failed during fact checking: {e}")
                     return FactCheckResult(
@@ -946,7 +1052,9 @@ class ResearchToolExecutor:
                 source_dicts,
             )
             try:
-                content, _ = await complete(engine, messages, max_tokens=512)
+                content, _ = await complete(
+                    engine, messages, max_tokens=512, timeout_s=deadline.remaining()
+                )
             except Exception as e:
                 logger.warning(f"Fact-check synthesis failed: {e}")
                 return FactCheckResult(
@@ -1003,6 +1111,8 @@ class ResearchToolExecutor:
         """
         logger.info(f"Summarizing {len(request.urls)} sources (client: {client_id})")
 
+        deadline = Deadline(request.timeout_seconds)
+
         try:
             import httpx
 
@@ -1018,8 +1128,25 @@ class ResearchToolExecutor:
 
             async def fetch_and_summarize(url: str) -> dict[str, Any]:
                 """Fetch URL and create a summary."""
+                remaining = deadline.remaining()
+                if remaining <= 0:
+                    return {
+                        "url": url,
+                        "status": "error",
+                        "summary": "",
+                        "word_count": 0,
+                        "error": ErrorInfo(
+                            kind=ErrorKind.timeout,
+                            message=(
+                                "Skipped: summarization budget of "
+                                f"{request.timeout_seconds}s was exhausted"
+                            ),
+                        ).model_dump(mode="json"),
+                    }
                 try:
-                    async with httpx.AsyncClient(timeout=30.0) as client:
+                    async with httpx.AsyncClient(
+                        timeout=min(_SUMMARIZE_FETCH_TIMEOUT_S, remaining)
+                    ) as client:
                         response = await client.get(url, follow_redirects=True)
                         response.raise_for_status()
 

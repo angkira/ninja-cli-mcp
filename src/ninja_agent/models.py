@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from ninja_common.timeouts import MAX_TOOL_TIMEOUT_S
+
 
 # ============================================================================
 # Migration hint for every removed ``agent_delegate_*`` / ``agent_plan`` call.
@@ -36,7 +38,12 @@ class AgentExecCommandRequest(BaseModel):
     command: str = Field(..., description="Shell command to execute")
     repo_root: str = Field(..., description="Repository root (default cwd / safety scope)")
     cwd: str | None = Field(default=None, description="Working directory (defaults to repo_root)")
-    timeout: int = Field(default=120, description="Kill the command after this many seconds")
+    timeout: int = Field(
+        default=120,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description="Kill the command after this many seconds",
+    )
     allow_write: bool = Field(
         default=False, description="Must be True for commands that mutate files/state"
     )
@@ -203,7 +210,12 @@ class AgentRunAndDiagnoseRequest(BaseModel):
     command: str = Field(..., description="Shell command to execute and diagnose")
     repo_root: str = Field(..., description="Repository root path")
     cwd: str | None = Field(default=None, description="Working directory (defaults to repo_root)")
-    timeout: int = Field(default=120, description="Kill the command after this many seconds")
+    timeout: int = Field(
+        default=120,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description="Kill the command after this many seconds",
+    )
     allow_write: bool = Field(
         default=False, description="Must be True for commands that mutate files/state"
     )
@@ -246,7 +258,12 @@ class PipelineStep(BaseModel):
     cwd: str | None = Field(
         default=None, description="Working directory for this step (defaults to pipeline cwd)"
     )
-    timeout: int = Field(default=120, description="Timeout in seconds for this step")
+    timeout: int = Field(
+        default=120,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description="Timeout in seconds for this step",
+    )
     allow_write: bool = Field(
         default=False, description="Must be True for commands that mutate files/state"
     )
@@ -281,6 +298,15 @@ class AgentExecPipelineRequest(BaseModel):
     fail_fast: bool = Field(
         default=True,
         description="Halt pipeline on first failing step unless step has continue_on_error",
+    )
+    timeout_seconds: int = Field(
+        default=600,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for the whole pipeline, in seconds. Each step's own timeout "
+            "is narrowed to what is left; steps that no longer fit are reported as skipped."
+        ),
     )
 
 

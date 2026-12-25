@@ -277,3 +277,84 @@ async def test_file_search_requires_repo_root_at_the_framework_level() -> None:
     assert missing.is_error is True
     assert "repo_root" in _text(missing)
     assert valid.is_error is False
+
+
+# --------------------------------------------------------------------------- #
+# (6) Long-running tools advertise their own budget
+# --------------------------------------------------------------------------- #
+#: tool name -> (budget field, the default the schema must advertise).
+#: A tool that can legitimately run for minutes and declares nothing is waited
+#: on for a caller's 60 s fallback, which is how deep research used to die at
+#: 60 s (2026-12 chat 7384). The field must also be optional, so omitting it
+#: keeps working, and bounded, so a hostile argument cannot pin a turn forever.
+DECLARED_BUDGETS: dict[str, dict[str, tuple[str, int]]] = {
+    "ninja_researcher.server": {
+        "researcher_quick_research": ("timeout_seconds", 180),
+        "researcher_deep_research": ("timeout_seconds", 300),
+        "researcher_deep_research_batch": ("timeout_seconds", 600),
+        "researcher_generate_report": ("timeout_seconds", 180),
+        "researcher_fact_check": ("timeout_seconds", 120),
+        "researcher_summarize_sources": ("timeout_seconds", 180),
+    },
+    "ninja_coder.server": {
+        "coder_simple_task": ("timeout_seconds", 600),
+        "coder_execute_plan_sequential": ("timeout_seconds", 900),
+        "coder_execute_plan_parallel": ("timeout_seconds", 1200),
+        "coder_multi_agent_task": ("timeout_seconds", 1200),
+        "coder_submit_simple": ("timeout_seconds", 600),
+        "coder_submit_sequential": ("timeout_seconds", 900),
+        "coder_submit_parallel": ("timeout_seconds", 1200),
+    },
+    "ninja_agent.server": {
+        "agent_exec_command": ("timeout", 120),
+        "agent_run_and_diagnose": ("timeout", 120),
+        "agent_exec_pipeline": ("timeout_seconds", 600),
+    },
+}
+
+
+@pytest.mark.parametrize("module_name", SERVER_MODULES)
+def test_long_running_tools_declare_a_budget(module_name: str) -> None:
+    """Each long-running tool advertises a default, a ceiling and an optional field."""
+    declared = DECLARED_BUDGETS.get(module_name, {})
+    if not declared:
+        pytest.skip(f"no long-running tools in {module_name}")
+
+    tools = _tools(module_name)
+    mapping = REQUEST_MODELS[module_name]
+    problems: list[str] = []
+
+    for name, (field, expected_default) in declared.items():
+        tool = tools[name]
+        property_schema = tool.input_schema["properties"].get(field)
+        if property_schema is None:
+            problems.append(f"{name}: schema does not declare '{field}'")
+            continue
+        if property_schema.get("type") != "integer":
+            problems.append(f"{name}: '{field}' must be an integer, got {property_schema!r}")
+        if property_schema.get("default") != expected_default:
+            problems.append(
+                f"{name}: '{field}' default is {property_schema.get('default')!r}, "
+                f"expected {expected_default}"
+            )
+        minimum = property_schema.get("minimum")
+        maximum = property_schema.get("maximum")
+        if not isinstance(minimum, int) or not isinstance(maximum, int):
+            problems.append(f"{name}: '{field}' must declare integer minimum and maximum")
+        elif not minimum <= expected_default <= maximum:
+            problems.append(
+                f"{name}: '{field}' default {expected_default} is outside [{minimum}, {maximum}]"
+            )
+        if field in _required(tool.input_schema):
+            problems.append(f"{name}: '{field}' must stay optional for compatibility")
+
+        model_default = mapping[name].model_fields[field].default
+        # Either the tool enforces the same default, or it defers (None) to a
+        # backend default the schema mirrors (the coder driver's CLI timeout).
+        if model_default not in (expected_default, None):
+            problems.append(
+                f"{name}: request model default {model_default!r} disagrees with the "
+                f"advertised {expected_default}"
+            )
+
+    assert not problems, "\n".join(problems)

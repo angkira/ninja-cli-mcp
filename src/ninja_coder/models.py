@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from ninja_common.timeouts import MAX_TOOL_TIMEOUT_S
+
 
 class ExecutionMode(str, Enum):
     """Execution mode for plan steps."""
@@ -204,6 +206,16 @@ class SimpleTaskRequest(BaseModel):
         description="Model tier: smart, balanced, or fast. If unset, the default "
         "routing for the task type is used.",
     )
+    timeout_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for this call in seconds (1..3600), across retries. "
+            "Omit to use the code CLI's own configured timeout for a quick task "
+            f"(default {600}s)."
+        ),
+    )
 
 
 class SequentialPlanRequest(BaseModel):
@@ -236,6 +248,16 @@ class SequentialPlanRequest(BaseModel):
         description="Global deny glob patterns",
     )
     steps: list[PlanStep] = Field(..., description="Plan steps to execute in order")
+    timeout_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for this call in seconds (1..3600), across model "
+            "fallbacks. Omit to use the code CLI's own sequentially-configured timeout "
+            f"(default {900}s)."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -285,6 +307,16 @@ class ParallelPlanRequest(BaseModel):
         description="Global deny glob patterns",
     )
     steps: list[PlanStep] = Field(..., description="Plan steps to execute in parallel")
+    timeout_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for this call in seconds (1..3600), across model "
+            "fallbacks. Omit to use the code CLI's own parallel timeout "
+            f"(default {1200}s)."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -297,6 +329,31 @@ class ParallelPlanRequest(BaseModel):
 # ============================================================================
 # Response Models
 # ============================================================================
+
+
+class ProviderErrorInfo(BaseModel):
+    """Machine-readable reason the model provider refused the work.
+
+    Lets a calling agent tell an empty subscription from a broken tool.
+    """
+
+    kind: Literal[
+        "quota_exhausted",
+        "credits_empty",
+        "not_signed_in",
+        "unknown_model",
+        "rate_limited",
+        "provider_unavailable",
+        "other",
+    ] = Field(..., description="Error classification")
+    message: str = Field(..., description="Provider's own sentence, cleaned of keys and payloads")
+    status: int | None = Field(default=None, description="HTTP status, when the provider gave one")
+    reset_at: str | None = Field(
+        default=None, description="When the limit resets, as the provider phrased it"
+    )
+    retryable: bool = Field(
+        default=False, description="True only for transient errors; quota/auth are never retried"
+    )
 
 
 class StepResult(BaseModel):
@@ -333,6 +390,9 @@ class SimpleTaskResult(BaseModel):
         default_factory=list,
         description="Paths that were likely modified (best-effort)",
     )
+    error: ProviderErrorInfo | None = Field(
+        default=None, description="Typed provider failure (quota, credits, auth, ...)"
+    )
 
 
 class PlanExecutionResult(BaseModel):
@@ -351,6 +411,9 @@ class PlanExecutionResult(BaseModel):
         description="Path to a git patch of the agent's changes (worktree mode)",
     )
     notes: str = Field(default="", description="Additional notes or warnings")
+    error: ProviderErrorInfo | None = Field(
+        default=None, description="Typed provider failure (quota, credits, auth, ...)"
+    )
     execution_time: float | None = Field(
         None,
         description="Total execution time in seconds",
@@ -399,6 +462,15 @@ class MultiAgentTaskRequest(BaseModel):
         default_factory=list,
         description="Denied file patterns",
     )
+    timeout_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_TOOL_TIMEOUT_S,
+        description=(
+            "Wall-clock budget for this call in seconds (1..3600). Omit to use the "
+            f"code CLI's own parallel timeout (default {1200}s)."
+        ),
+    )
 
 
 class MultiAgentTaskResult(BaseModel):
@@ -413,6 +485,9 @@ class MultiAgentTaskResult(BaseModel):
         description="Files modified",
     )
     session_id: str | None = Field(None, description="Session ID if session was used")
+    error: ProviderErrorInfo | None = Field(
+        default=None, description="Typed provider failure (quota, credits, auth, ...)"
+    )
     message: str = Field(..., description="Result message")
 
 

@@ -67,6 +67,7 @@ from ninja_common.mcp_meta import (
 )
 from ninja_common.mcp_tasks import SqliteTaskStore, make_session_progress_callback, task_scope
 from ninja_common.telemetry import configure_telemetry
+from ninja_common.timeouts import MAX_TOOL_TIMEOUT_S, timeout_seconds_schema
 
 
 # Set up logging to stderr (stdout is for MCP protocol)
@@ -100,6 +101,9 @@ TOOLS: list[Tool] = [
                 },
                 "timeout": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_TOOL_TIMEOUT_S,
+                    "default": 120,
                     "description": "Kill the command after this many seconds",
                 },
                 "allow_write": {
@@ -232,6 +236,9 @@ TOOLS: list[Tool] = [
                 },
                 "timeout": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_TOOL_TIMEOUT_S,
+                    "default": 120,
                     "description": "Kill the command after this many seconds",
                 },
                 "allow_write": {
@@ -268,7 +275,13 @@ TOOLS: list[Tool] = [
                                 "type": "string",
                                 "description": "Working directory for this step",
                             },
-                            "timeout": {"type": "integer", "description": "Timeout in seconds"},
+                            "timeout": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": MAX_TOOL_TIMEOUT_S,
+                                "default": 120,
+                                "description": "Timeout in seconds",
+                            },
                             "allow_write": {
                                 "type": "boolean",
                                 "description": "Allow file mutations",
@@ -294,6 +307,11 @@ TOOLS: list[Tool] = [
                     "type": "boolean",
                     "description": "Halt on first failing step (default: True)",
                 },
+                "timeout_seconds": timeout_seconds_schema(
+                    600,
+                    "Budget for the whole pipeline; each step's own timeout is narrowed "
+                    "to what is left and steps that no longer fit are reported as skipped.",
+                ),
             },
             "required": ["steps", "repo_root"],
         },

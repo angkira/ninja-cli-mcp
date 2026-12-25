@@ -242,14 +242,26 @@ async def synthesize_report(
     topic: str,
     sources: list[dict[str, Any]],
     report_type: str,
+    *,
+    timeout_s: float = 90.0,
 ) -> str:
-    """Synthesize a Markdown report from sources using the engine."""
+    """Synthesize a Markdown report from sources using the engine.
+
+    Args:
+        engine: Resolved synthesis engine.
+        topic: Report topic.
+        sources: Source dicts to cite.
+        report_type: Report style.
+        timeout_s: Per-request timeout in seconds; callers pass what is left of
+            their own budget so the report cannot outlive the tool's deadline.
+    """
     max_tokens = _REPORT_MAX_TOKENS.get(report_type, 4096)
     content, _ = await complete(
         engine,
         build_report_messages(topic, sources, report_type),
         max_tokens=max_tokens,
         return_citations=engine.kind == "perplexity",
+        timeout_s=timeout_s,
     )
     return content
 
@@ -258,12 +270,22 @@ async def synthesize_answer(
     engine: SynthesisEngine,
     query: str,
     sources: list[dict[str, Any]],
+    *,
+    timeout_s: float = 90.0,
 ) -> str:
-    """Synthesize a short direct answer from search results using the engine."""
+    """Synthesize a short direct answer from search results using the engine.
+
+    Args:
+        engine: Resolved synthesis engine.
+        query: The research question.
+        sources: Search results to cite.
+        timeout_s: Per-request timeout in seconds, bounded by the caller's budget.
+    """
     content, _ = await complete(
         engine,
         build_answer_messages(query, sources),
         max_tokens=1024,
         return_citations=engine.kind == "perplexity",
+        timeout_s=timeout_s,
     )
     return content

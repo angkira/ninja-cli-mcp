@@ -92,6 +92,7 @@ from ninja_common.mcp_tasks import (
 )
 from ninja_common.security import RequestDeduplicator
 from ninja_common.telemetry import configure_telemetry
+from ninja_common.timeouts import timeout_seconds_schema
 
 
 if TYPE_CHECKING:
@@ -363,6 +364,11 @@ TOOLS: list[Tool] = [
                     "description": "Execution mode (always 'quick' for single-pass code writing)",
                     "default": "quick",
                 },
+                "timeout_seconds": timeout_seconds_schema(
+                    600,
+                    "Budget for the whole call, retries included; omit it to use the "
+                    "code CLI's own quick timeout (600 s by default).",
+                ),
                 "request_key": _REQUEST_KEY_SCHEMA,
             },
             "required": ["task", "repo_root"],
@@ -487,6 +493,11 @@ TOOLS: list[Tool] = [
                         "required": [],
                     },
                 },
+                "timeout_seconds": timeout_seconds_schema(
+                    900,
+                    "Budget for the whole plan, model fallbacks included; omit it to use "
+                    "the code CLI's own sequential timeout (900 s by default).",
+                ),
                 "request_key": _REQUEST_KEY_SCHEMA,
             },
             "required": ["repo_root", "steps"],
@@ -579,6 +590,11 @@ TOOLS: list[Tool] = [
                         "required": [],
                     },
                 },
+                "timeout_seconds": timeout_seconds_schema(
+                    1200,
+                    "Budget for the whole parallel batch, model fallbacks included; omit it "
+                    "to use the code CLI's own parallel timeout (1200 s by default).",
+                ),
                 "request_key": _REQUEST_KEY_SCHEMA,
             },
             "required": ["repo_root", "steps"],
@@ -638,6 +654,11 @@ TOOLS: list[Tool] = [
                     ),
                     "default": [],
                 },
+                "timeout_seconds": timeout_seconds_schema(
+                    1200,
+                    "Budget for the whole multi-agent run; omit it to use the code CLI's "
+                    "own parallel timeout (1200 s by default).",
+                ),
                 "request_key": _REQUEST_KEY_SCHEMA,
             },
             "required": ["task", "repo_root"],

@@ -16,6 +16,11 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ninja_coder.provider_errors import (
+    last_meaningful_lines,
+    parse_provider_error,
+)
+
 # Daemon removed - using simple subprocess mode for reliability
 from ninja_coder.strategies.base import (
     CLICapabilities,
@@ -25,6 +30,7 @@ from ninja_coder.strategies.base import (
 )
 from ninja_common.defaults import KNOWN_MODEL_PROVIDER_PREFIXES
 from ninja_common.logging_utils import get_logger
+from ninja_common.redaction import credential_values
 
 
 if TYPE_CHECKING:
@@ -396,8 +402,18 @@ class OpenCodeStrategy:
         # errors are emitted at the very end of the run.
         error_window = combined_output[-8000:]
 
+        # The CLI's own JSON error events are the authoritative account of a
+        # provider refusal; read them before any text heuristics.
+        secrets = credential_values(
+            extra=[getattr(getattr(self, "config", None), "openai_api_key", None)]
+        )
+        provider_error = parse_provider_error(stdout, secrets)
+
         # A genuine auth marker is a failure even when the CLI exited 0.
         if _is_auth_failure(error_window):
+            success = False
+        # A quota/credit/auth/model refusal is a failure whatever the exit code.
+        if provider_error is not None and provider_error.terminal:
             success = False
 
         # OpenCode-specific error patterns (comprehensive)
@@ -585,6 +601,25 @@ class OpenCodeStrategy:
                 if error_lines:
                     notes = error_lines[-1][:200]
 
+        # A typed provider refusal replaces every heuristic message above and is
+        # never retried unless it is transient (rate limit / provider outage).
+        # Quota, credit, auth and unknown-model errors are not retryable and
+        # must not trigger a silent switch to another model.
+        if not success and provider_error is not None:
+            summary = provider_error.summary
+            notes = f"Provider output (untrusted): {provider_error.message}"
+            if provider_error.reset_at:
+                notes = f"{notes} (resets: {provider_error.reset_at})"
+            retryable_error = provider_error.retryable
+        elif not success and summary == "❌ Task failed":
+            # Unknown failure: show the CLI's last words, never a bare message.
+            tail = last_meaningful_lines(stdout, stderr, known_values=secrets)
+            if tail:
+                summary = f"❌ Task failed (exit {exit_code}). Last output: {tail}"[:400]
+                notes = notes or tail
+            else:
+                summary = f"❌ Task failed (exit {exit_code}) with no error output"
+
         # OpenCode can write a Python representation of a list of source fragments
         # instead of joining those fragments into the file contents.
         if success and suspected_paths:
@@ -658,6 +693,7 @@ class OpenCodeStrategy:
             touched_paths=suspected_paths,
             retryable_error=retryable_error,
             session_id=session_id,
+            provider_error=provider_error if not success else None,
         )
 
     def should_retry(

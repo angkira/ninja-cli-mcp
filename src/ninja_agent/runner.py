@@ -61,8 +61,10 @@ from ninja_agent.models import (
 )
 from ninja_common.logging_utils import get_logger
 from ninja_common.rate_balancer import rate_balanced
+from ninja_common.redaction import credential_values, redact_secrets
 from ninja_common.security import monitored
 from ninja_common.subprocess_runner import run_cancellable
+from ninja_common.timeouts import Deadline
 
 
 logger = get_logger(__name__)
@@ -122,32 +124,6 @@ WRITE_PATTERNS: tuple[re.Pattern[str], ...] = (
 #: unquoted arrows (``a->b``, ``a=>b``) never match.
 _REDIRECT_RE: re.Pattern[str] = re.compile(r"(?:^|[|;&\s\w)\]}])(?:\d+)?>>?\s*(\S+)")
 
-#: Redaction patterns — mirrors ``TaskLogger._redact_sensitive_data`` so log
-#: tails and command output redact the same secret shapes.
-REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(sk-[a-zA-Z0-9_-]{20,})"), "[REDACTED_API_KEY]"),
-    (re.compile(r"(api[_-]key[a-zA-Z0-9]{10,})", re.IGNORECASE), "[REDACTED_API_KEY]"),
-    (re.compile(r"(token[a-zA-Z0-9]{10,})", re.IGNORECASE), "[REDACTED_TOKEN]"),
-    (
-        re.compile(
-            r'(["\']?(password|passwd|pwd)["\']?\s*[:=]\s*["\'][^"\']{3,}["\'])',
-            re.IGNORECASE,
-        ),
-        "[REDACTED_PASSWORD]",
-    ),
-    (
-        re.compile(
-            r'(["\']?(secret|key)["\']?\s*[:=]\s*["\'][^"\']{3,}["\'])',
-            re.IGNORECASE,
-        ),
-        "[REDACTED_SECRET]",
-    ),
-    (
-        re.compile(r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})"),
-        "[REDACTED_EMAIL]",
-    ),
-)
-
 
 def redact_text(text: str) -> str:
     """Redact secret-like shapes from free text.
@@ -158,10 +134,7 @@ def redact_text(text: str) -> str:
     Returns:
         Text with secrets replaced by ``[REDACTED_*]`` markers.
     """
-    redacted = text
-    for pattern, replacement in REDACT_PATTERNS:
-        redacted = pattern.sub(replacement, redacted)
-    return redacted
+    return redact_secrets(text, credential_values())
 
 
 def _consume_arithmetic(cmd: str, i: int) -> int:
@@ -1329,6 +1302,7 @@ class RunnerToolExecutor:
         step_results: list[PipelineStepResult] = []
         halt = False
         overall_success = True
+        deadline = Deadline(request.timeout_seconds)
 
         for step in request.steps:
             if halt:
@@ -1346,13 +1320,37 @@ class RunnerToolExecutor:
                 )
                 continue
 
+            if deadline.exhausted():
+                overall_success = False
+                step_results.append(
+                    PipelineStepResult(
+                        command=step.command,
+                        name=step.name,
+                        success=False,
+                        returncode=None,
+                        duration_seconds=0.0,
+                        skipped=True,
+                        summary=(
+                            f"Skipped: pipeline budget of {request.timeout_seconds}s was "
+                            "exhausted by earlier steps."
+                        ),
+                        condensed_output="",
+                    )
+                )
+                continue
+
             step_cwd = step.cwd or request.cwd
+            # The pipeline budget narrows each step's own timeout so the whole
+            # run cannot outlive the value the schema declared.
+            step_timeout = (
+                step.timeout if deadline.remaining() >= step.timeout else deadline.attempt_timeout()
+            )
             t0 = time.monotonic()
             cmd_res = await self.run_command(
                 cmd=step.command,
                 cwd=step_cwd,
                 repo_root=request.repo_root,
-                timeout=step.timeout,
+                timeout=step_timeout,
                 allow_write=step.allow_write,
             )
             duration = round(time.monotonic() - t0, 3)

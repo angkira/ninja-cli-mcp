@@ -156,6 +156,7 @@ answer when a synthesis engine is configured.
 - `max_results` (integer, optional): Maximum sources/citations (1-50, default: 10)
 - `enrich` (boolean, optional): Fetch pages for real extracted snippets (default: true)
 - `include_domains` / `exclude_domains` / `prefer_domains` (array, optional): Domain filters
+- `timeout_seconds` (integer, optional): Budget for the whole call (1-3600, default: 180)
 
 **Returns:** `status`, `query`, `provider`, `model`, `answer`, `sources`, `error`.
 
@@ -171,6 +172,7 @@ Perform comprehensive research with multiple queries and produce a written repor
 - `parallel_agents` (integer, optional): Parallel agents (1-8, default: 4)
 - `synthesize` (boolean, optional): Produce a written report when an engine is available (default: true)
 - `report_type` (string, optional): Report style when synthesizing
+- `timeout_seconds` (integer, optional): Budget for the whole call (1-3600, default: 300)
 
 **Returns:** `status`, `topic`, `sources_found`, `sources`, `summary`, `report`, `provider`.
 
@@ -206,6 +208,7 @@ Generate a comprehensive report from research sources.
 - `report_type` (string, optional): Report type ("comprehensive", "summary", "technical", "executive")
 - `parallel_agents` (integer, optional): Parallel synthesis agents (1-8, default: 4)
 - `use_llm` (boolean, optional): Force LLM synthesis on/off (omit for auto: LLM when an engine is configured, else the template)
+- `timeout_seconds` (integer, optional): Budget for the single synthesis pass (1-3600, default: 180); the deterministic template is used when the LLM does not fit
 
 ### researcher_fact_check
 
@@ -214,6 +217,7 @@ Verify a claim against web sources.
 **Parameters:**
 - `claim` (string, required): Claim to verify
 - `sources` (array, optional): URLs to check against (auto-search if empty)
+- `timeout_seconds` (integer, optional): Budget for the search plus the verdict (1-3600, default: 120)
 
 ### researcher_summarize_sources
 
@@ -222,6 +226,7 @@ Summarize multiple web sources.
 **Parameters:**
 - `urls` (array, required): URLs to summarize
 - `max_length` (integer, optional): Max summary length in words (100-5000, default: 500)
+- `timeout_seconds` (integer, optional): Budget for all fetches (1-3600, default: 180); URLs that no longer fit are reported as skipped
 
 ### researcher_arxiv_search
 
@@ -257,6 +262,7 @@ Run up to 5 deep-research requests strictly serially.
 - `mode` (string, optional): Only `serial` is supported
 - `inter_call_delay_s` (number, optional): Delay between calls (0-120, default: 15)
 - `on_error` (string, optional): `continue` | `abort` | `retry_backoff` (default)
+- `timeout_seconds` (integer, optional): Budget for the whole batch (1-3600, default: 600); each sub-request is narrowed to what is left
 
 ### Deep research parameters
 
@@ -265,6 +271,18 @@ Run up to 5 deep-research requests strictly serially.
 - `include_domains` (array, optional): Keep only hosts matching these
 - `exclude_domains` (array, optional): Drop hosts matching these (subdomains too)
 - `prefer_domains` (array, optional): Order matching hosts first, preserving relative order
+- `timeout_seconds` (integer, optional): Budget for one deep-research sub-request (default: 300)
+
+### Budgets
+
+Every long-running tool declares `timeout_seconds` in its input schema. This is
+what a relay in front of the server (the KnotGate adapter derives its per-call
+deadline from the tool schema) waits for; a tool that declares nothing is cut
+off at the caller's 60 s fallback. The value is enforced, not decorative: the
+tool narrows its internal waits (provider search, page enrichment, LLM
+synthesis) to what is left and returns partial findings, a typed
+`error.kind == "timeout"` payload, or a skipped-source list when the budget
+runs out. Omitting the field keeps the documented default.
 
 ## Usage Examples
 
